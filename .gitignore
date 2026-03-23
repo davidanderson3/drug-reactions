@@ -1,0 +1,7 @@
+.DS_Store
+.zsh_history
+data/raw/*
+data/reference/mappings*
+data/reference/ohdsi*
+outputs/*
+nSIDES for REAL-KG/*
