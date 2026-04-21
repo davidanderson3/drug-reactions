@@ -1,0 +1,1 @@
+../../../scripts/map_drug_effect_pairs_snomed.py

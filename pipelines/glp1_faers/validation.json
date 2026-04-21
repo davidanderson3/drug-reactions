@@ -1,0 +1,26 @@
+{
+  "mapped_tsv": {
+    "expected_total_rows": 5237,
+    "max_multiple_preferred_rows": 30,
+    "max_unmatched_rows": 950,
+    "min_preferred_rows": 4300,
+    "required_columns": [
+      "ingredient_names",
+      "effect_meddra_id",
+      "effect_name",
+      "faers_case_count",
+      "max_incidence_per_1000",
+      "max_multiple_of_avg",
+      "preferred_mapping_codes",
+      "preferred_mapping_strings"
+    ]
+  },
+  "report_html": {
+    "required_sections": [
+      "Most Relevant Reactions By Ingredient",
+      "Unmatched",
+      "All Unmatched Pairs",
+      "Local UMLS SNOMED Results For Unmatched Pairs"
+    ]
+  }
+}

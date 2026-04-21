@@ -1,0 +1,1 @@
+../../../scripts/build_drugs_label_offsides_report.py

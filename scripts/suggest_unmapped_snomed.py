@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 import argparse
 import csv
+import gzip
 import hashlib
 import math
 import os
+import pickle
 import re
 import sys
 from collections import Counter, defaultdict
 from difflib import SequenceMatcher
+from pathlib import Path
 
 from _cache_utils import load_or_build_gzip_pickle
-from _paths import repo_path
+from _paths import default_mrrel_path, default_snomed_snapshot_root, repo_path
 
 
 STOP_TOKENS = {
@@ -70,6 +73,8 @@ STRICT_TOKENS = {
     "acquired",
     "complete",
     "partial",
+    "overdose",
+    "underdose",
 }
 
 ROMAN_TOKENS = {"i", "v", "x"}
@@ -85,6 +90,13 @@ MDR_PARENT_REASON = "MDR_PARENT_FALLBACK"
 MDR_PARENT_REASON_CUI = "MDR_PARENT_FALLBACK_CUI_MATCH"
 MDR_PARENT_REASON_STRING = "MDR_PARENT_FALLBACK_STRING_MATCH"
 MDR_PARENT_REASON_CUI_AND_STRING = "MDR_PARENT_FALLBACK_CUI_AND_STRING_MATCH"
+SNOMED_BROADER_REASON = "SNOMED_BROADER_FALLBACK"
+SNOMED_BROADER_CODE_COLUMN = "snomed_broader_codes"
+SNOMED_BROADER_STRING_COLUMN = "snomed_broader_strings"
+SNOMED_BROADER_CONFIDENCE_COLUMN = "snomed_broader_confidence"
+SNOMED_BROADER_REASON_COLUMN = "snomed_broader_reason"
+SNOMED_BROADER_CHILD_CODE_COLUMN = "snomed_broader_child_codes"
+SNOMED_BROADER_CHILD_STRING_COLUMN = "snomed_broader_child_strings"
 MDR_TTY_RANK = {
     "PT": 0,
     "LLT": 1,
@@ -93,6 +105,7 @@ MDR_TTY_RANK = {
     "OS": 4,
     "OL": 5,
 }
+SNOMED_IS_A_TYPE_ID = "116680003"
 MDR_PARENT_LEVEL_PENALTY = {
     "PT": 0.0,
     "LLT": 0.02,
@@ -121,7 +134,7 @@ def parse_args():
     )
     parser.add_argument(
         "--snapshot-root",
-        default="",
+        default=default_snomed_snapshot_root(),
         help="SNOMED CT RF2 Snapshot root directory",
     )
     parser.add_argument(
@@ -131,7 +144,7 @@ def parse_args():
     )
     parser.add_argument(
         "--mrrel",
-        default="/Users/andersondm2/umls-2/data/MRREL.RRF",
+        default=default_mrrel_path(),
         help="Optional MRREL.RRF path for MedDRA parent fallback on unmapped rows",
     )
     parser.add_argument(
@@ -159,8 +172,8 @@ def parse_args():
     parser.add_argument(
         "--mdr-parent-min-score",
         type=float,
-        default=0.55,
-        help="Minimum score required to emit a MedDRA-parent fallback suggestion",
+        default=0.75,
+        help="Minimum score required to retain a MedDRA-parent fallback suggestion",
     )
     parser.add_argument(
         "--candidate-cache",
@@ -259,6 +272,24 @@ def discover_rf2_files(snapshot_root):
     if not description_path or not concept_path:
         raise SystemExit(f"Could not find RF2 Description/Concept Snapshot files under: {snapshot_root}")
     return description_path, concept_path, language_path
+
+
+def discover_rf2_relationship_file(snapshot_root):
+    terminology_dir = os.path.join(snapshot_root, "Terminology")
+    relationship_path = ""
+
+    for name in os.listdir(terminology_dir):
+        if name.startswith("sct2_Relationship_Snapshot") and name.endswith(".txt"):
+            relationship_path = os.path.join(terminology_dir, name)
+            break
+        if name.startswith("sct2_sRefset_OWLExpressionSnapshot"):
+            continue
+        if name.startswith("sct2_StatedRelationship_Snapshot") and name.endswith(".txt") and not relationship_path:
+            relationship_path = os.path.join(terminology_dir, name)
+
+    if not relationship_path:
+        raise SystemExit(f"Could not find RF2 Relationship Snapshot file under: {snapshot_root}")
+    return relationship_path
 
 
 def load_rf2_candidates(snapshot_root, mrconso_path=""):
@@ -429,19 +460,19 @@ def load_ohdsi_candidates(concept_path, synonym_path):
 
 
 def load_snomed_candidates(snapshot_root, concept_path, synonym_path, mrconso_path=""):
-    if snapshot_root:
-        return load_rf2_candidates(snapshot_root, mrconso_path)
-    return load_ohdsi_candidates(concept_path, synonym_path)
+    if not snapshot_root:
+        raise SystemExit("SNOMED RF2 Snapshot root is required; no OHDSI fallback is allowed.")
+    return load_rf2_candidates(snapshot_root, mrconso_path)
 
 
 def candidate_cache_dependencies(snapshot_root, concept_path, synonym_path, mrconso_path):
-    if snapshot_root:
-        description_path, rf2_concept_path, language_path = discover_rf2_files(snapshot_root)
-        deps = [description_path, rf2_concept_path]
-        if language_path:
-            deps.append(language_path)
-    else:
-        deps = [concept_path, synonym_path]
+    if not snapshot_root:
+        raise SystemExit("SNOMED RF2 Snapshot root is required; no OHDSI fallback is allowed.")
+    description_path, rf2_concept_path, language_path = discover_rf2_files(snapshot_root)
+    relationship_path = discover_rf2_relationship_file(snapshot_root)
+    deps = [description_path, rf2_concept_path, relationship_path]
+    if language_path:
+        deps.append(language_path)
     if mrconso_path:
         deps.append(mrconso_path)
     return deps
@@ -454,17 +485,25 @@ def load_snomed_candidates_cached(
     mrconso_path,
     cache_path,
 ):
-    payload = load_or_build_gzip_pickle(
-        cache_path,
-        candidate_cache_dependencies(
+    try:
+        dependencies = candidate_cache_dependencies(
             snapshot_root, concept_path, synonym_path, mrconso_path
-        ),
-        lambda: {
-            "candidates": load_snomed_candidates(
-                snapshot_root, concept_path, synonym_path, mrconso_path
-            )
-        },
-    )
+        )
+    except (FileNotFoundError, SystemExit):
+        if not os.path.exists(cache_path):
+            raise
+        with gzip.open(cache_path, "rb") as f:
+            payload = pickle.load(f)
+    else:
+        payload = load_or_build_gzip_pickle(
+            cache_path,
+            dependencies,
+            lambda: {
+                "candidates": load_snomed_candidates(
+                    snapshot_root, concept_path, synonym_path, mrconso_path
+                )
+            },
+        )
     candidates = payload.get("candidates")
     if not candidates:
         raise SystemExit("Cached SNOMED candidate index is empty.")
@@ -608,6 +647,73 @@ def load_meddra_parent_index_cached(
             )
         },
     )
+    return payload.get("parent_index", {})
+
+
+def load_snomed_parent_index(snapshot_root, target_codes, concepts_by_code):
+    target_codes = {code for code in target_codes if code and code in concepts_by_code}
+    if not target_codes:
+        return {}
+
+    relationship_path = discover_rf2_relationship_file(snapshot_root)
+    parent_index = defaultdict(list)
+    seen = defaultdict(set)
+    with open(relationship_path, "r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        for row in reader:
+            if row.get("active") != "1":
+                continue
+            if row.get("typeId") != SNOMED_IS_A_TYPE_ID:
+                continue
+            child_code = (row.get("sourceId") or "").strip()
+            parent_code = (row.get("destinationId") or "").strip()
+            if child_code not in target_codes or not parent_code or parent_code not in concepts_by_code:
+                continue
+            if parent_code in seen[child_code]:
+                continue
+            seen[child_code].add(parent_code)
+            parent_index[child_code].append(parent_code)
+
+    for child_code in parent_index:
+        parent_index[child_code].sort(
+            key=lambda code: (
+                strip_semantic_tag(concepts_by_code.get(code, {}).get("name", "")).lower(),
+                code,
+            )
+        )
+    return parent_index
+
+
+def load_snomed_parent_index_cached(
+    snapshot_root,
+    target_codes,
+    concepts_by_code,
+    cache_dir,
+    dependency_paths,
+):
+    target_codes = sorted({code for code in target_codes if code})
+    if not target_codes:
+        return {}
+
+    digest = hashlib.sha256("\n".join(target_codes).encode("utf-8")).hexdigest()[:16]
+    cache_path = os.path.join(cache_dir, f"snomed_parent_index_{digest}.pkl.gz")
+    try:
+        payload = load_or_build_gzip_pickle(
+            cache_path,
+            dependency_paths,
+            lambda: {
+                "parent_index": load_snomed_parent_index(
+                    snapshot_root,
+                    target_codes,
+                    concepts_by_code,
+                )
+            },
+        )
+    except (FileNotFoundError, SystemExit):
+        if not os.path.exists(cache_path):
+            return {}
+        with gzip.open(cache_path, "rb") as f:
+            payload = pickle.load(f)
     return payload.get("parent_index", {})
 
 
@@ -771,9 +877,23 @@ def score_broader_candidate(
 
 
 def suggest_for_term(term, concepts, idf, by_token, mode):
+    candidates = collect_term_candidates(term, concepts, idf, by_token, mode)
+    if not candidates:
+        return None
+    best = candidates[0]
+    return {
+        "score": best["lexical_score"],
+        "code": best["code"],
+        "name": best["name"],
+        "confidence": best["confidence"],
+        "reason": best["reason"],
+    }
+
+
+def collect_term_candidates(term, concepts, idf, by_token, mode, limit=600):
     term_tokens = set(tokenize(term))
     if not term_tokens:
-        return None
+        return []
     strong_tokens = {token for token in term_tokens if token not in WEAK_TOKENS}
     if not strong_tokens:
         strong_tokens = set(term_tokens)
@@ -790,12 +910,13 @@ def suggest_for_term(term, concepts, idf, by_token, mode):
             candidate_counts[concept_id] += weight
 
     if not candidate_counts:
-        return None
+        return []
 
-    def find_best(require_strict):
-        best = None
-        for concept_id, _count in candidate_counts.most_common(600):
+    def collect(require_strict):
+        matches = []
+        for concept_id, _count in candidate_counts.most_common(limit):
             concept = concepts[concept_id]
+            best_for_concept = None
             for candidate_name in concept["names"][:8]:
                 score_data = score_candidate(
                     term,
@@ -809,24 +930,37 @@ def suggest_for_term(term, concepts, idf, by_token, mode):
                 )
                 if score_data is None:
                     continue
-                if best is None or score_data["score"] > best["score"]:
-                    best = {
-                        "score": score_data["score"],
-                        "code": concept["code"],
-                        "name": candidate_name,
-                        "confidence": confidence_level(score_data),
-                        "reason": reason_code(score_data),
-                    }
-        return best
+                candidate = {
+                    "lexical_score": score_data["score"],
+                    "score": score_data["score"],
+                    "code": concept["code"],
+                    "name": candidate_name,
+                    "confidence": confidence_level(score_data),
+                    "reason": reason_code(score_data),
+                }
+                if best_for_concept is None or candidate["lexical_score"] > best_for_concept["lexical_score"]:
+                    best_for_concept = candidate
+            if best_for_concept is not None:
+                matches.append(best_for_concept)
+        matches.sort(
+            key=lambda item: (-item["lexical_score"], item["name"], item["code"])
+        )
+        return matches
 
-    best = find_best(require_strict=True)
-    if best is None and mode == "best_effort":
-        best = find_best(require_strict=False)
-    return best
+    candidates = collect(require_strict=True)
+    if not candidates and mode == "best_effort":
+        candidates = collect(require_strict=False)
+    return candidates
 
 
 def hierarchy_confidence(score):
     if score >= 0.75:
+        return "medium"
+    return "low"
+
+
+def broader_confidence(score):
+    if score >= 0.82:
         return "medium"
     return "low"
 
@@ -937,6 +1071,103 @@ def suggest_from_meddra_parents(
     return best
 
 
+def suggest_from_snomed_broader(
+    term,
+    candidate_matches,
+    snomed_parent_index,
+    concepts_by_code,
+    idf,
+):
+    term_tokens = set(tokenize(term))
+    if not term_tokens:
+        return None
+    strong_tokens = {token for token in term_tokens if token not in WEAK_TOKENS}
+    if not strong_tokens:
+        strong_tokens = set(term_tokens)
+    anchor_tokens = sorted(
+        strong_tokens,
+        key=lambda token: (idf.get(token, 0.0), token),
+        reverse=True,
+    )[:2]
+
+    best = None
+    seen = set()
+    for candidate in candidate_matches:
+        child_code = (candidate.get("code") or "").strip()
+        child_name = (candidate.get("name") or "").strip()
+        child_score = float(candidate.get("lexical_score") or 0.0)
+        if not child_code or not child_name:
+            continue
+        child_tokens = set(tokenize(child_name))
+        if not child_tokens:
+            continue
+        if any(token not in child_tokens for token in anchor_tokens):
+            continue
+        child_extra_tokens = {
+            token
+            for token in child_tokens
+            if token not in strong_tokens and token not in WEAK_TOKENS
+        }
+        if len(child_extra_tokens) > 1:
+            continue
+        for parent_code in snomed_parent_index.get(child_code, ()):
+            if (child_code, parent_code) in seen:
+                continue
+            seen.add((child_code, parent_code))
+            parent_concept = concepts_by_code.get(parent_code)
+            if parent_concept is None:
+                continue
+            for parent_name in parent_concept.get("names", ())[:6]:
+                parent_tokens = set(tokenize(parent_name))
+                if not parent_tokens:
+                    continue
+                parent_retained = strong_tokens & parent_tokens
+                parent_retained_weight = sum(idf.get(token, 1.0) for token in parent_retained)
+                parent_term_weight = sum(idf.get(token, 1.0) for token in strong_tokens) or 1.0
+                parent_retained_ratio = parent_retained_weight / parent_term_weight
+                if parent_retained_ratio < 0.45:
+                    continue
+                if anchor_tokens and not any(token in parent_tokens for token in anchor_tokens):
+                    continue
+                score_data = score_broader_candidate(
+                    term,
+                    child_name,
+                    "PT",
+                    parent_name,
+                    term_tokens,
+                    strong_tokens,
+                    anchor_tokens,
+                    idf,
+                )
+                if score_data is None:
+                    continue
+                score = score_data["score"] + 0.08 * min(child_score, 1.0)
+                rank = (
+                    score,
+                    child_score,
+                    -len(tokenize(parent_name)),
+                    parent_name,
+                    parent_code,
+                )
+                if best is None or rank > best["_rank"]:
+                    best = {
+                        "score": score,
+                        "code": parent_code,
+                        "name": parent_name,
+                        "confidence": broader_confidence(score),
+                        "reason": SNOMED_BROADER_REASON,
+                        "source": "snomed_broader",
+                        "child_code": child_code,
+                        "child_name": child_name,
+                        "_rank": rank,
+                    }
+
+    if best is None:
+        return None
+    best.pop("_rank", None)
+    return best
+
+
 def upsert_columns(fieldnames):
     for column_name in (
         MDR_PARENT_CODE_COLUMN,
@@ -1038,13 +1269,10 @@ def main():
                 row_string_codes=parse_code_list(row.get("string_codes", "")),
             )
 
-        permissive_reason = suggestion and suggestion.get("reason") in {
-            MDR_PARENT_REASON_CUI,
-            MDR_PARENT_REASON_STRING,
-            MDR_PARENT_REASON_CUI_AND_STRING,
-        }
-        if suggestion and suggestion.get("source") == "mdr_parent" and (
-            permissive_reason or suggestion["score"] >= args.mdr_parent_min_score
+        if (
+            suggestion
+            and suggestion.get("source") == "mdr_parent"
+            and suggestion["score"] >= args.mdr_parent_min_score
         ):
             row[MDR_PARENT_CODE_COLUMN] = suggestion["code"]
             row[MDR_PARENT_STRING_COLUMN] = suggestion["name"]

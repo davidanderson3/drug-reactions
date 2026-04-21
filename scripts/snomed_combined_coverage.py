@@ -8,9 +8,10 @@ import re
 import sys
 import time
 from difflib import SequenceMatcher
+from pathlib import Path
 
-from _cache_utils import load_or_build_gzip_pickle
-from _paths import repo_path
+from _cache_utils import cache_is_fresh, load_or_build_gzip_pickle
+from _paths import default_mrconso_path, repo_path
 
 
 def norm_text(value):
@@ -34,6 +35,8 @@ LEXICAL_REPLACEMENTS = {
     "tumour": "tumor",
     "foetal": "fetal",
     "paediatric": "pediatric",
+    "anaesthesia": "anesthesia",
+    "anaesthetic": "anesthetic",
     "anaemia": "anemia",
     "behaviour": "behavior",
     "colour": "color",
@@ -57,6 +60,7 @@ LEXICAL_TOKEN_CANONICAL = {
     "infected": "infectious",
     "fibrotic": "fibrosis",
     "ulceration": "ulcer",
+    "died": "dead",
 }
 LEXICAL_NO_STEM_TOKENS = {
     "fibrosis",
@@ -96,6 +100,9 @@ LEXICAL_STOP_TOKENS = {
     "event",
     "situation",
     "syndrome",
+    "patient",
+    "nos",
+    "unspecified",
 }
 LEXICAL_FORM_PREFERRED = "preferred"
 LEXICAL_FORM_SYNONYM = "synonym"
@@ -115,6 +122,27 @@ NON_CLINICAL_ARTIFACT_DOMAINS = {
     "Spec Anatomic Site",
     "Specimen",
     "Unit",
+}
+GENERIC_WRAPPER_PATTERNS = (
+    "disorder of ",
+    "finding of ",
+    "abnormal ",
+    "mass of ",
+    "disease of ",
+    "event of ",
+    "procedure of ",
+)
+SUBTYPE_AXIS_TOKENS = {
+    "left",
+    "right",
+    "upper",
+    "lower",
+    "small",
+    "large",
+    "proximal",
+    "distal",
+    "anterior",
+    "posterior",
 }
 
 
@@ -171,6 +199,56 @@ def load_cache(cache_path):
     if not term_to_cuis or not snomed_by_cui:
         raise SystemExit("term_to_cuis/snomed_by_cui not found in cache")
     return term_to_cuis, snomed_by_cui
+
+
+def load_active_snomedct_us_codes_from_mrconso(mrconso_path, progress_every=0):
+    csv.field_size_limit(max(csv.field_size_limit(), 10_000_000))
+    non_obsolete_by_code = {}
+    count = 0
+    last_log = time.time()
+    with open(mrconso_path, "r", encoding="latin-1", errors="replace", newline="") as f:
+        reader = csv.reader(f, delimiter="|")
+        for row in reader:
+            count += 1
+            if progress_every and count % progress_every == 0:
+                if time.time() - last_log >= 2:
+                    print(f"[progress] SNOMEDCT_US MRCONSO lines: {count:,}", file=sys.stderr)
+                    last_log = time.time()
+            if len(row) < 17:
+                continue
+            if row[11] != "SNOMEDCT_US":
+                continue
+            code = row[13].strip()
+            suppress = row[16].strip()
+            if not code:
+                continue
+            current = non_obsolete_by_code.get(code, False)
+            non_obsolete_by_code[code] = current or suppress != "O"
+    active_codes = {code for code, is_active in non_obsolete_by_code.items() if is_active}
+    if not active_codes:
+        raise SystemExit("No active SNOMEDCT_US codes found in MRCONSO.")
+    return active_codes
+
+
+def load_active_snomedct_us_codes_cached(mrconso_path, cache_path, progress_every=0):
+    if not cache_is_fresh(cache_path, [mrconso_path]) and not os.path.exists(mrconso_path):
+        raise SystemExit(
+            "MRCONSO.RRF is required to build the active SNOMEDCT_US cache, "
+            f"but was not found at: {mrconso_path}"
+        )
+    payload = load_or_build_gzip_pickle(
+        cache_path,
+        [mrconso_path],
+        lambda: {
+            "active_snomedct_us_codes": load_active_snomedct_us_codes_from_mrconso(
+                mrconso_path, progress_every
+            ),
+        },
+    )
+    active_codes = payload.get("active_snomedct_us_codes", set())
+    if not active_codes:
+        raise SystemExit("No active SNOMEDCT_US codes loaded from cached MRCONSO index.")
+    return active_codes
 
 
 def parse_concept_raw_line(line):
@@ -275,6 +353,112 @@ def load_snomed_concept_metadata(concept_path):
                 }
 
     return metadata_by_code
+
+
+def load_snomed_standard_replacement_map(
+    concept_path,
+    relationship_path,
+    concept_metadata_by_code=None,
+):
+    csv.field_size_limit(max(csv.field_size_limit(), 10_000_000))
+    concept_meta_by_id = {}
+    with open(concept_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        for row in reader:
+            if (row.get("vocabulary_id") or "").strip() != "SNOMED":
+                continue
+            concept_id = (row.get("concept_id") or "").strip()
+            concept_code = (row.get("concept_code") or "").strip()
+            if not concept_id or not concept_code:
+                continue
+            concept_meta_by_id[concept_id] = {
+                "code": concept_code,
+                "standard_concept": (row.get("standard_concept") or "").strip(),
+                "invalid_reason": (row.get("invalid_reason") or "").strip(),
+            }
+
+    replacements = {}
+    with open(relationship_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        for row in reader:
+            if (row.get("relationship_id") or "").strip() != "Maps to":
+                continue
+            if (row.get("invalid_reason") or "").strip():
+                continue
+            source = concept_meta_by_id.get((row.get("concept_id_1") or "").strip())
+            target = concept_meta_by_id.get((row.get("concept_id_2") or "").strip())
+            if not source or not target:
+                continue
+
+            target_code = target["code"]
+            target_meta = (concept_metadata_by_code or {}).get(target_code, {})
+            target_is_active_standard = (
+                (target_meta.get("standard_concept") or target.get("standard_concept") or "").strip() == "S"
+                and not (target_meta.get("invalid_reason") or target.get("invalid_reason") or "").strip()
+            )
+            if not target_is_active_standard:
+                continue
+
+            source_is_active_standard = (
+                (source.get("standard_concept") or "").strip() == "S"
+                and not (source.get("invalid_reason") or "").strip()
+            )
+            if source_is_active_standard:
+                continue
+
+            source_code = source["code"]
+            if source_code and source_code != target_code:
+                replacements[source_code] = target_code
+    return replacements
+
+
+def normalize_snomed_by_cui_entries(
+    snomed_by_cui,
+    allowed_snomed_codes,
+    replacement_by_code=None,
+):
+    replacement_by_code = replacement_by_code or {}
+    normalized = {}
+    for cui, entries in snomed_by_cui.items():
+        seen = set()
+        normalized_entries = []
+        for entry in entries:
+            code = (entry.get("code") or "").strip()
+            target_code = replacement_by_code.get(code, code)
+            if target_code not in allowed_snomed_codes:
+                continue
+            normalized_entry = dict(entry)
+            normalized_entry["code"] = target_code
+            dedupe_key = (
+                normalized_entry.get("code"),
+                normalized_entry.get("tty"),
+                normalized_entry.get("str"),
+            )
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            normalized_entries.append(normalized_entry)
+        if normalized_entries:
+            normalized[cui] = normalized_entries
+    return normalized
+
+
+def load_ohdsi_snomed_metadata_cached(concept_path, cache_path):
+    payload = load_or_build_gzip_pickle(
+        cache_path,
+        [concept_path],
+        lambda: {
+            "allowed_snomed_codes": load_allowed_snomed_codes(concept_path),
+            "concept_metadata_by_code": load_snomed_concept_metadata(concept_path),
+        },
+    )
+    allowed_codes = payload.get("allowed_snomed_codes", set())
+    concept_metadata_by_code = payload.get("concept_metadata_by_code", {})
+    if not allowed_codes:
+        raise SystemExit("No valid standard SNOMED codes found in cached OHDSI metadata.")
+    if not concept_metadata_by_code:
+        raise SystemExit("No SNOMED concept metadata found in cached OHDSI metadata.")
+    return set(allowed_codes), concept_metadata_by_code
 
 
 def load_snomed_terms_from_cache(snomed_by_cui):
@@ -808,7 +992,195 @@ def preferred_label_semantic_rank(term, preferred_forms):
     return best or (0, 0, 0, 0, 0)
 
 
-def lexical_tie_break_preferred_codes(term, preferred_codes, lexical_forms_by_code):
+def code_type_preference_rank(concept_meta):
+    if not concept_meta:
+        return (9, 9, 9)
+    concept_class = (concept_meta.get("concept_class_id") or "").strip()
+    domain = (concept_meta.get("domain_id") or "").strip()
+    class_rank = {
+        "Disorder": 0,
+        "Clinical Finding": 1,
+        "Observable Entity": 4,
+        "Morph Abnormality": 5,
+        "Qualifier Value": 6,
+        "Body Structure": 7,
+        "Specimen": 8,
+    }.get(concept_class, 3 if domain == CONDITION_LIKE_DOMAIN else 9)
+    domain_rank = {
+        "Condition": 0,
+        "Observation": 1,
+        "Measurement": 2,
+        "Procedure": 3,
+    }.get(domain, 9)
+    standard_rank = 0 if concept_meta.get("standard_concept") == "S" else 1
+    return (class_rank, domain_rank, standard_rank)
+
+
+def canonical_code_display_key(code, lexical_forms_by_code, concept_metadata_by_code):
+    concept_name = ""
+    if concept_metadata_by_code:
+        concept_name = (concept_metadata_by_code.get(code, {}).get("concept_name") or "").strip()
+    candidate_forms = []
+    if concept_name:
+        candidate_forms.append(concept_name)
+    for form_entry in lexical_forms_by_code.get(code, ()):
+        if isinstance(form_entry, tuple):
+            candidate_forms.append(form_entry[0])
+        else:
+            candidate_forms.append(form_entry)
+    normalized_forms = [
+        normalize_lexical_text(form)
+        for form in candidate_forms
+        if normalize_lexical_text(form)
+    ]
+    if not normalized_forms:
+        return ""
+    return min(normalized_forms, key=lambda value: (len(value), value))
+
+
+def semantic_family_display_key(code, lexical_forms_by_code, concept_metadata_by_code):
+    concept_name = ""
+    if concept_metadata_by_code:
+        concept_name = (concept_metadata_by_code.get(code, {}).get("concept_name") or "").strip()
+    if concept_name:
+        family_key = lexical_token_set_key(concept_name)
+        if family_key:
+            return family_key
+    for form_entry in lexical_forms_by_code.get(code, ()):
+        form = form_entry[0] if isinstance(form_entry, tuple) else form_entry
+        family_key = lexical_token_set_key(form)
+        if family_key:
+            return family_key
+    return ""
+
+
+def collapse_semantic_family_preferred_codes(preferred_codes, lexical_forms_by_code, concept_metadata_by_code):
+    if len(preferred_codes) <= 1:
+        return preferred_codes
+
+    grouped_codes = {}
+    for code in preferred_codes:
+        key = semantic_family_display_key(code, lexical_forms_by_code, concept_metadata_by_code)
+        if not key:
+            continue
+        grouped_codes.setdefault(key, []).append(code)
+
+    if not grouped_codes or all(len(codes) == 1 for codes in grouped_codes.values()):
+        return preferred_codes
+
+    collapsed = set(preferred_codes)
+    for codes in grouped_codes.values():
+        if len(codes) <= 1:
+            continue
+        representative = min(
+            codes,
+            key=lambda code: (
+                code_type_preference_rank((concept_metadata_by_code or {}).get(code)),
+                canonical_code_display_key(code, lexical_forms_by_code, concept_metadata_by_code),
+                code,
+            ),
+        )
+        collapsed.difference_update(codes)
+        collapsed.add(representative)
+    return collapsed
+
+
+def wrapper_specificity_rank(term, code, lexical_forms_by_code, concept_metadata_by_code):
+    concept_name = ""
+    if concept_metadata_by_code:
+        concept_name = (concept_metadata_by_code.get(code, {}).get("concept_name") or "").strip()
+    if not concept_name:
+        for form_entry in lexical_forms_by_code.get(code, ()):
+            concept_name = form_entry[0] if isinstance(form_entry, tuple) else form_entry
+            if concept_name:
+                break
+    concept_norm = normalize_lexical_text(concept_name)
+    term_token_set = set(lexical_tokens(term))
+    concept_token_set = set(lexical_tokens(concept_name))
+    wrapper_penalty = sum(1 for pattern in GENERIC_WRAPPER_PATTERNS if concept_norm.startswith(pattern))
+    broad_penalty = sum(
+        1
+        for token in concept_token_set
+        if token in {"disorder", "finding", "abnormal", "change", "reaction"}
+        and token not in term_token_set
+    )
+    overlap = len(term_token_set & concept_token_set)
+    extra = len(concept_token_set - term_token_set)
+    return (-wrapper_penalty, -broad_penalty, overlap, -extra, -len(concept_norm), concept_norm)
+
+
+def keep_well_fit_umls_api_codes(term, preferred_codes, lexical_forms_by_code):
+    kept = set()
+    for code in preferred_codes:
+        forms = lexical_forms_by_code.get(code, ())
+        score = lexical_candidate_score(term, forms)
+        if (
+            score["preferred_exact_text"]
+            or score["exact_text"]
+            or score["preferred_exact_tokens"]
+            or score["exact_tokens"]
+            or score["token_overlap"] >= 2
+            or score["f1"] >= 0.5
+            or (score["token_overlap"] >= 1 and score["sequence"] >= 0.75)
+        ):
+            kept.add(code)
+    return kept
+
+
+def is_specific_subtype_axis_ambiguity(term, preferred_codes, lexical_forms_by_code, concept_metadata_by_code):
+    if len(preferred_codes) <= 1:
+        return False
+    term_tokens = set(lexical_tokens(term))
+    if term_tokens & SUBTYPE_AXIS_TOKENS:
+        return False
+
+    family_keys = set()
+    subtype_signatures = set()
+    for code in preferred_codes:
+        family_key = semantic_family_display_key(code, lexical_forms_by_code, concept_metadata_by_code)
+        if not family_key:
+            return False
+        family_tokens = set(family_key.split())
+        subtype_tokens = tuple(sorted(family_tokens & SUBTYPE_AXIS_TOKENS))
+        if not subtype_tokens:
+            return False
+        family_keys.add(tuple(sorted(family_tokens - SUBTYPE_AXIS_TOKENS)))
+        subtype_signatures.add(subtype_tokens)
+    return len(family_keys) == 1 and len(subtype_signatures) == len(preferred_codes)
+
+
+def collapse_duplicate_preferred_codes(preferred_codes, lexical_forms_by_code, concept_metadata_by_code):
+    if len(preferred_codes) <= 1:
+        return preferred_codes
+
+    grouped_codes = {}
+    for code in preferred_codes:
+        key = canonical_code_display_key(code, lexical_forms_by_code, concept_metadata_by_code)
+        if not key:
+            continue
+        grouped_codes.setdefault(key, []).append(code)
+
+    if not grouped_codes or all(len(codes) == 1 for codes in grouped_codes.values()):
+        return preferred_codes
+
+    collapsed = set(preferred_codes)
+    for codes in grouped_codes.values():
+        if len(codes) <= 1:
+            continue
+        representative = min(
+            codes,
+            key=lambda code: (
+                code_type_preference_rank((concept_metadata_by_code or {}).get(code)),
+                canonical_code_display_key(code, lexical_forms_by_code, concept_metadata_by_code),
+                code,
+            ),
+        )
+        collapsed.difference_update(codes)
+        collapsed.add(representative)
+    return collapsed
+
+
+def lexical_tie_break_preferred_codes(term, preferred_codes, lexical_forms_by_code, concept_metadata_by_code=None):
     if len(preferred_codes) <= 1:
         return preferred_codes
 
@@ -823,7 +1195,13 @@ def lexical_tie_break_preferred_codes(term, preferred_codes, lexical_forms_by_co
         ]
         preferred_score = lexical_candidate_score(term, preferred_forms)
         semantic_rank = preferred_label_semantic_rank(term, preferred_forms)
-        composite_rank = (score["rank"], semantic_rank, preferred_score["rank"])
+        wrapper_rank = wrapper_specificity_rank(
+            term,
+            code,
+            lexical_forms_by_code,
+            concept_metadata_by_code,
+        )
+        composite_rank = (score["rank"], semantic_rank, preferred_score["rank"], wrapper_rank)
         scored.append((code, score, preferred_score, semantic_rank, composite_rank))
 
     scored.sort(key=lambda item: (item[4], item[0]), reverse=True)
@@ -890,37 +1268,57 @@ def concept_type_tie_break_preferred_codes(preferred_codes, concept_metadata_by_
     if len(preferred_codes) <= 1 or not concept_metadata_by_code:
         return preferred_codes
 
-    condition_like_codes = {
+    ranked_codes = {
+        code: code_type_preference_rank(concept_metadata_by_code.get(code))
+        for code in preferred_codes
+    }
+    best_rank = min(ranked_codes.values())
+    best_codes = {code for code, rank in ranked_codes.items() if rank == best_rank}
+    if len(best_codes) == len(preferred_codes):
+        return preferred_codes
+    return best_codes
+
+
+def active_standard_preferred_codes(preferred_codes, concept_metadata_by_code):
+    if len(preferred_codes) <= 1 or not concept_metadata_by_code:
+        return preferred_codes
+
+    active_standard_codes = {
         code
         for code in preferred_codes
-        if is_condition_like_concept(concept_metadata_by_code.get(code))
+        if (
+            (concept_metadata_by_code.get(code) or {}).get("standard_concept") == "S"
+            and not (concept_metadata_by_code.get(code) or {}).get("invalid_reason")
+        )
     }
-    if not condition_like_codes:
-        return preferred_codes
-
-    other_codes = set(preferred_codes) - condition_like_codes
-    if not other_codes:
-        return preferred_codes
-    if not all(
-        is_non_clinical_artifact_concept(concept_metadata_by_code.get(code))
-        for code in other_codes
-    ):
-        return preferred_codes
-
-    return condition_like_codes
+    return active_standard_codes or preferred_codes
 
 
 def preferred_mapping_codes(term, method_codes, lexical_forms_by_code, concept_metadata_by_code=None):
+    normalized_method_codes = {
+        "cui": set(method_codes.get("cui", ()) or ()),
+        "string": set(method_codes.get("string", ()) or ()),
+        "meddra_map": set(method_codes.get("meddra_map", ()) or ()),
+        "snomed_map": set(method_codes.get("snomed_map", ()) or ()),
+        "umls_api": set(method_codes.get("umls_api", ()) or ()),
+        "ohdsi": set(method_codes.get("ohdsi", ()) or ()),
+    }
+    if concept_metadata_by_code:
+        normalized_method_codes = {
+            method_name: active_standard_preferred_codes(codes, concept_metadata_by_code)
+            for method_name, codes in normalized_method_codes.items()
+        }
     priorities = [
-        "meddra_map",
-        "snomed_map",
-        "ohdsi",
         "cui",
         "string",
+        "meddra_map",
+        "snomed_map",
+        "umls_api",
+        "ohdsi",
     ]
     best_method = None
     for method_name in priorities:
-        codes = method_codes[method_name]
+        codes = normalized_method_codes[method_name]
         if not codes:
             continue
         best_method = method_name
@@ -929,11 +1327,15 @@ def preferred_mapping_codes(term, method_codes, lexical_forms_by_code, concept_m
     if best_method is None:
         return set()
 
-    preferred = set(method_codes[best_method])
+    preferred = set(normalized_method_codes[best_method])
     if len(preferred) <= 1:
         return preferred
 
-    string_overlap = preferred & set(method_codes["string"])
+    preferred = active_standard_preferred_codes(preferred, concept_metadata_by_code)
+    if len(preferred) <= 1:
+        return preferred
+
+    string_overlap = preferred & normalized_method_codes["string"]
     if string_overlap:
         if len(string_overlap) == 1:
             return string_overlap
@@ -941,20 +1343,54 @@ def preferred_mapping_codes(term, method_codes, lexical_forms_by_code, concept_m
 
     code_counts = {}
     for codes in (
-        method_codes["meddra_map"],
-        method_codes["snomed_map"],
-        method_codes["ohdsi"],
-        method_codes["cui"],
-        method_codes["string"],
+        normalized_method_codes["meddra_map"],
+        normalized_method_codes["snomed_map"],
+        normalized_method_codes["umls_api"],
+        normalized_method_codes["ohdsi"],
+        normalized_method_codes["cui"],
+        normalized_method_codes["string"],
     ):
         for code in codes:
             code_counts[code] = code_counts.get(code, 0) + 1
 
     best_count = max(code_counts.get(code, 0) for code in preferred)
     preferred = {code for code in preferred if code_counts.get(code, 0) == best_count}
-    preferred = lexical_tie_break_preferred_codes(term, preferred, lexical_forms_by_code)
+    preferred = collapse_duplicate_preferred_codes(
+        preferred,
+        lexical_forms_by_code,
+        concept_metadata_by_code,
+    )
+    preferred = collapse_semantic_family_preferred_codes(
+        preferred,
+        lexical_forms_by_code,
+        concept_metadata_by_code,
+    )
+    if best_method == "umls_api":
+        umls_fit_codes = keep_well_fit_umls_api_codes(term, preferred, lexical_forms_by_code)
+        if umls_fit_codes:
+            preferred = umls_fit_codes
+        else:
+            return set()
+    if is_specific_subtype_axis_ambiguity(
+        term,
+        preferred,
+        lexical_forms_by_code,
+        concept_metadata_by_code,
+    ):
+        return preferred
+    preferred = lexical_tie_break_preferred_codes(
+        term,
+        preferred,
+        lexical_forms_by_code,
+        concept_metadata_by_code,
+    )
     concept_filtered = concept_type_tie_break_preferred_codes(
         preferred,
+        concept_metadata_by_code,
+    )
+    concept_filtered = collapse_duplicate_preferred_codes(
+        concept_filtered,
+        lexical_forms_by_code,
         concept_metadata_by_code,
     )
     if concept_filtered != preferred and len(concept_filtered) > 1:
@@ -962,6 +1398,7 @@ def preferred_mapping_codes(term, method_codes, lexical_forms_by_code, concept_m
             term,
             concept_filtered,
             lexical_forms_by_code,
+            concept_metadata_by_code,
         )
     return concept_filtered
 
@@ -969,7 +1406,7 @@ def preferred_mapping_codes(term, method_codes, lexical_forms_by_code, concept_m
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "Report combined SNOMED matches using string matching, UMLS CUI synonymy, "
+            "Report combined SNOMED matches using UMLS CUI synonymy, string matching, "
             "MedDRA->SNOMED map, SNOMED->MedDRA map, and OHDSI MedDRA/SNOMED mappings "
             "and hierarchy."
         )
@@ -1001,7 +1438,7 @@ def main():
     )
     parser.add_argument(
         "--mrconso",
-        default="/Users/andersondm2/umls-2/data/MRCONSO.RRF",
+        default=default_mrconso_path(),
         help="Path to MRCONSO.RRF",
     )
     parser.add_argument(
@@ -1046,6 +1483,18 @@ def main():
         args.progress_every = 0
 
     term_to_cuis, snomed_by_cui = load_cache(args.mrconso_cache)
+    allowed_snomed_codes = load_allowed_snomed_codes(args.ohdsi_concept)
+    concept_metadata_by_code = load_snomed_concept_metadata(args.ohdsi_concept)
+    standard_replacement_by_code = load_snomed_standard_replacement_map(
+        args.ohdsi_concept,
+        args.ohdsi_relationship,
+        concept_metadata_by_code,
+    )
+    snomed_by_cui = normalize_snomed_by_cui_entries(
+        snomed_by_cui,
+        allowed_snomed_codes,
+        standard_replacement_by_code,
+    )
     snomed_strings = load_snomed_terms_from_cache(snomed_by_cui)
     snomed_string_codes = build_snomed_string_codes(
         term_to_cuis,
@@ -1059,13 +1508,11 @@ def main():
         args.ohdsi_relationship,
         args.ohdsi_map_cache,
     )
-    allowed_snomed_codes = load_allowed_snomed_codes(args.ohdsi_concept)
     lexical_forms_by_code = load_snomed_lexical_forms(
         args.ohdsi_concept,
         snomed_by_cui,
         allowed_snomed_codes,
     )
-    concept_metadata_by_code = load_snomed_concept_metadata(args.ohdsi_concept)
     term_to_mdr_codes = load_mrconso_mdr_codes_cached(
         args.mrconso,
         args.mrconso_meddra_cache,

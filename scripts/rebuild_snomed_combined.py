@@ -2,8 +2,9 @@
 import argparse
 import subprocess
 import sys
+from pathlib import Path
 
-from _paths import repo_path
+from _paths import default_mrconso_path, default_mrrel_path, default_snomed_snapshot_root, repo_path
 from _source_requirements import require_sources
 
 
@@ -53,12 +54,12 @@ def parse_args():
     )
     parser.add_argument(
         "--mrconso",
-        default="/Users/andersondm2/umls-2/data/MRCONSO.RRF",
+        default=default_mrconso_path(),
         help="Path to MRCONSO.RRF",
     )
     parser.add_argument(
         "--mrrel",
-        default="/Users/andersondm2/umls-2/data/MRREL.RRF",
+        default=default_mrrel_path(),
         help="Path to MRREL.RRF for MedDRA parent fallback",
     )
     parser.add_argument(
@@ -88,7 +89,7 @@ def parse_args():
     )
     parser.add_argument(
         "--snapshot-root",
-        default="",
+        default=default_snomed_snapshot_root(),
         help="Optional SNOMED RF2 Snapshot root to use instead of OHDSI SNOMED candidates",
     )
     parser.add_argument(

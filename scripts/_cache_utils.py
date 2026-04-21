@@ -2,6 +2,7 @@
 import gzip
 import os
 import pickle
+import tempfile
 
 
 def ensure_parent_dir(path):
@@ -31,13 +32,23 @@ def load_gzip_pickle(cache_path):
 
 def save_gzip_pickle(cache_path, payload):
     ensure_parent_dir(cache_path)
-    with gzip.open(cache_path, "wb") as f:
-        pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=".cache-", suffix=".pkl.gz", dir=os.path.dirname(cache_path) or None)
+    os.close(tmp_fd)
+    try:
+        with gzip.open(tmp_path, "wb", compresslevel=1) as f:
+            pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_path, cache_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
 
 
 def load_or_build_gzip_pickle(cache_path, dependency_paths, builder):
     if cache_is_fresh(cache_path, dependency_paths):
-        return load_gzip_pickle(cache_path)
+        try:
+            return load_gzip_pickle(cache_path)
+        except (EOFError, OSError, pickle.UnpicklingError):
+            pass
     payload = builder()
     save_gzip_pickle(cache_path, payload)
     return payload

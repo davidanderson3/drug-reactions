@@ -63,6 +63,120 @@ RXNAV_PRODUCT_TTYS = {
     "SCDFP",
     "SBDFP",
 }
+MANUAL_MEDDRA_NAME_OVERRIDES = {
+    "10006068": "Bromides measurement",
+    "10009226": "Chloride measurement",
+    "10011612": "Copper measurement",
+    "10012769": "Disseminated intravascular coagulation",
+    "10014139": "Electroconvulsive therapy",
+    "10016272": "Iron measurement",
+    "10017735": "Passing flatus",
+    "10018213": "Glomerular filtration rate",
+    "10021270": "Immunoglobulin G measurement",
+    "10022400": "International normalized ratio",
+    "10023271": "Potassium measurement",
+    "10024054": "Low density lipoprotein cholesterol measurement",
+    "10024985": "Lumbar puncture",
+    "10033336": "Phosphorus measurement",
+    "10033746": "Parity finding",
+    "10034772": "Hydrogen ion concentration",
+    "10039249": "Respiratory tract infection",
+    "10039769": "Selenium measurement",
+    "10041458": "Single photon emission computed tomography",
+    "10046848": "Urinary tract infection",
+    "10047667": "VLDL cholesterol measurement",
+    "10087193": "Next generation sequencing",
+}
+NON_REACTION_MEDDRA_IDS = {
+    "10006068",  # Bromides measurement
+    "10009226",  # Chloride measurement
+    "10011612",  # Copper measurement
+    "10014139",  # Electroconvulsive therapy
+    "10016272",  # Iron measurement
+    "10018213",  # Glomerular filtration rate
+    "10021270",  # Immunoglobulin G measurement
+    "10022400",  # International normalized ratio
+    "10023271",  # Potassium measurement
+    "10024054",  # LDL measurement
+    "10024985",  # Lumbar puncture
+    "10033336",  # Phosphorus measurement
+    "10033746",  # Parity finding
+    "10034772",  # Hydrogen ion concentration
+    "10039769",  # Selenium measurement
+    "10041458",  # SPECT
+    "10047667",  # VLDL measurement
+    "10087193",  # NGS
+}
+NON_REACTION_EFFECT_NAMES = {
+    "Adverse drug reaction",
+    "Adverse reaction",
+    "Amylase",
+    "Amylase increased",
+    "Anesthesia",
+    "Blood calcitonin",
+    "Blood calcitonin increased",
+    "Blood glucose",
+    "Blood pressure",
+    "Cardiac disorder",
+    "Cardiovascular evaluation",
+    "Coronary revascularization",
+    "Diabetes",
+    "Diabetic",
+    "Elderly",
+    "Eye disorder",
+    "Fasting",
+    "Gastrointestinal disorder",
+    "Glucagon",
+    "Glucose",
+    "Heart rate",
+    "Heart rate increased",
+    "Hospitalisation",
+    "Hospitalization",
+    "Immune system disorder",
+    "Infant",
+    "Injection",
+    "Injury",
+    "Insulin",
+    "Investigation",
+    "LDL cholesterol",
+    "Lipase",
+    "Lipase increased",
+    "Magnesium",
+    "Missed dose",
+    "Nervous",
+    "Nervous system disorder",
+    "Oral contraceptive",
+    "Overdose",
+    "Pancreatic enzymes",
+    "Paracetamol",
+    "Plasma glucose",
+    "Pregnancy",
+    "Sedation",
+    "Sodium",
+    "Thyroxine",
+    "Vascular disorder",
+    "Weight",
+}
+ONSIDES_SECTION_GROUP_LABELS = {
+    "adverse_reactions": "Adverse reactions",
+    "warnings": "Warnings",
+    "contraindications": "Contraindications",
+    "indications": "Indications",
+    "drug_interactions": "Drug interactions",
+}
+ONSIDES_SECTION_GROUP_CODES = {
+    "adverse_reactions": {"AR", "AE", "NA"},
+    "warnings": {"BW", "WP", "WA", "PR"},
+    "contraindications": {"CI"},
+    "indications": {"IND"},
+    "drug_interactions": {"DI"},
+}
+ONSIDES_SECTION_GROUP_ORDER = tuple(ONSIDES_SECTION_GROUP_LABELS.keys())
+ONSIDES_LABEL_SECTION_TO_GROUP = {
+    section_code: group
+    for group, codes in ONSIDES_SECTION_GROUP_CODES.items()
+    for section_code in codes
+}
 
 
 @dataclass
@@ -265,7 +379,57 @@ def load_meddra_name_map(
         code = row["meddra_id"]
         if code in meddra_ids:
             names[code] = row["meddra_name"]
+    for code, override_name in MANUAL_MEDDRA_NAME_OVERRIDES.items():
+        if code in meddra_ids:
+            names[code] = override_name
     return names
+
+
+def canonicalize_effect_name(effect_id: str, effect_name: str) -> str:
+    return (MANUAL_MEDDRA_NAME_OVERRIDES.get(effect_id) or effect_name or "").strip()
+
+
+def is_non_reaction_effect(effect_id: str, effect_name: str) -> bool:
+    if effect_id in NON_REACTION_MEDDRA_IDS:
+        return True
+    cleaned = (effect_name or "").strip()
+    if cleaned in NON_REACTION_EFFECT_NAMES:
+        return True
+    normalized = cleaned.lower()
+    return any(
+        marker in normalized
+        for marker in (
+            " measurement",
+            " concentration",
+            " ratio",
+            " puncture",
+            " tomography",
+            " therapy",
+            " sequencing",
+            " lipoprotein cholesterol",
+            " parity finding",
+        )
+    )
+
+
+def normalize_onsides_section_groups(raw_value: str) -> Tuple[str, ...]:
+    if not raw_value.strip():
+        return ONSIDES_SECTION_GROUP_ORDER
+    values = []
+    seen = set()
+    for token in raw_value.replace("|", ",").split(","):
+        normalized = token.strip().lower().replace(" ", "_")
+        if not normalized:
+            continue
+        if normalized not in ONSIDES_SECTION_GROUP_LABELS:
+            raise ValueError(
+                "Unknown OnSIDES section group "
+                f"'{token.strip()}'. Expected one of: {', '.join(ONSIDES_SECTION_GROUP_ORDER)}"
+            )
+        if normalized not in seen:
+            seen.add(normalized)
+            values.append(normalized)
+    return tuple(values)
 
 
 def load_drug_rows(
@@ -608,31 +772,51 @@ def ingredient_to_labels(
 
 
 def build_label_effect_indices(
-    path: Path, labels_of_interest: Set[str]
-) -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]]]:
-    effect_labels: Dict[str, Set[str]] = defaultdict(set)
-    label_effects: Dict[str, Set[str]] = defaultdict(set)
+    path: Path, labels_of_interest: Set[str], allowed_section_groups: Tuple[str, ...]
+) -> Tuple[
+    Dict[str, Dict[str, Set[str]]],
+    Dict[str, Dict[str, Set[str]]],
+    Dict[str, Dict[str, Set[str]]],
+]:
+    effect_labels: Dict[str, Dict[str, Set[str]]] = {
+        group: defaultdict(set) for group in allowed_section_groups
+    }
+    label_effects: Dict[str, Dict[str, Set[str]]] = {
+        group: defaultdict(set) for group in allowed_section_groups
+    }
+    effect_section_codes: Dict[str, Dict[str, Set[str]]] = {
+        group: defaultdict(set) for group in allowed_section_groups
+    }
     if not labels_of_interest:
-        return effect_labels, label_effects
+        return effect_labels, label_effects, effect_section_codes
+    allowed_groups = set(allowed_section_groups)
     for row in read_dict_csv(path):
         label = row["product_label_id"]
         if label not in labels_of_interest:
             continue
+        label_section = (row.get("label_section") or "").strip().upper()
+        section_group = ONSIDES_LABEL_SECTION_TO_GROUP.get(label_section)
+        if section_group is None or section_group not in allowed_groups:
+            continue
         effect = row["effect_meddra_id"]
-        effect_labels[effect].add(label)
-        label_effects[label].add(effect)
-    return effect_labels, label_effects
+        effect_labels[section_group][effect].add(label)
+        label_effects[section_group][label].add(effect)
+        effect_section_codes[section_group][effect].add(label_section)
+    return effect_labels, label_effects, effect_section_codes
 
 
 def build_ingredient_label_effects(
-    ingredient_labels: Dict[str, Set[str]], label_effects: Dict[str, Set[str]]
-) -> Dict[str, Set[str]]:
-    ingredient_effects: Dict[str, Set[str]] = {}
-    for ingredient, labels in ingredient_labels.items():
-        effects: Set[str] = set()
-        for label in labels:
-            effects.update(label_effects.get(label, set()))
-        ingredient_effects[ingredient] = effects
+    ingredient_labels: Dict[str, Set[str]],
+    label_effects: Dict[str, Dict[str, Set[str]]],
+) -> Dict[str, Dict[str, Set[str]]]:
+    ingredient_effects: Dict[str, Dict[str, Set[str]]] = {}
+    for section_group, group_label_effects in label_effects.items():
+        ingredient_effects[section_group] = {}
+        for ingredient, labels in ingredient_labels.items():
+            effects: Set[str] = set()
+            for label in labels:
+                effects.update(group_label_effects.get(label, set()))
+            ingredient_effects[section_group][ingredient] = effects
     return ingredient_effects
 
 
@@ -703,6 +887,7 @@ def build_report(
     drug_name_column: Optional[str],
     use_rxnav_fallback: bool = False,
     rxnav_timeout: float = 20.0,
+    onsides_section_groups: Tuple[str, ...] = ONSIDES_SECTION_GROUP_ORDER,
 ) -> None:
     ingredient_to_product_path = data_dir / "vocab_rxnorm_ingredient_to_product.csv"
     product_to_rxnorm_path = data_dir / "product_to_rxnorm.csv"
@@ -807,16 +992,24 @@ def build_report(
         f"Label join scope: ingredients_with_products={len(ingredient_products)}, "
         f"products={len(all_relevant_products)}, labels={len(all_relevant_labels)}"
     )
+    print(
+        "OnSIDES section groups: "
+        + ", ".join(ONSIDES_SECTION_GROUP_LABELS[group] for group in onsides_section_groups)
+    )
 
-    effect_labels, label_effects = build_label_effect_indices(
-        product_adverse_effect_path, labels_of_interest=all_relevant_labels
+    effect_labels, label_effects, effect_section_codes = build_label_effect_indices(
+        product_adverse_effect_path,
+        labels_of_interest=all_relevant_labels,
+        allowed_section_groups=onsides_section_groups,
     )
     ingredient_label_effects = build_ingredient_label_effects(ingredient_labels, label_effects)
 
     offsides_stats, ingredient_offsides_effects = load_offsides_stats_for_drugs(offsides_path, selected_ingredients)
     print(f"OFFSIDES pairs for resolved ingredients: {len(offsides_stats)}")
 
-    all_effects: Set[str] = set(effect_labels.keys())
+    all_effects: Set[str] = set()
+    for group_effects in effect_labels.values():
+        all_effects.update(group_effects.keys())
     for effects in ingredient_offsides_effects.values():
         all_effects.update(effects)
 
@@ -828,73 +1021,126 @@ def build_report(
     )
 
     rows: List[dict] = []
+    skipped_non_reaction_rows = 0
+    skipped_blank_effect_name_rows = 0
     ingredient_has_evidence: Dict[str, bool] = {}
+    section_group_priority = {group: index for index, group in enumerate(ONSIDES_SECTION_GROUP_ORDER)}
+
+    def append_effect_row(
+        ingredient: str,
+        effect: str,
+        labels_for_ingredient: Set[str],
+        label_count: int,
+        section_group: str,
+        has_label_support: bool,
+    ) -> None:
+        nonlocal skipped_non_reaction_rows, skipped_blank_effect_name_rows
+
+        supported_labels = (
+            len(labels_for_ingredient & effect_labels.get(section_group, {}).get(effect, set()))
+            if has_label_support
+            else 0
+        )
+        support_ratio = (supported_labels / label_count) if label_count else 0.0
+        off = offsides_stats.get((ingredient, effect))
+        in_offsides = off is not None
+        ensemble_score = compute_ensemble_confidence(
+            label_support_ratio=support_ratio,
+            has_label_support=has_label_support,
+            off=off,
+            in_offsides=in_offsides,
+        )
+
+        effect_name_value = canonicalize_effect_name(effect, effect_name.get(effect, ""))
+        if not effect_name_value and off and off.condition_name:
+            effect_name_value = canonicalize_effect_name(effect, off.condition_name)
+        if not effect_name_value:
+            skipped_blank_effect_name_rows += 1
+            return
+        if section_group == "adverse_reactions" and is_non_reaction_effect(effect, effect_name_value):
+            skipped_non_reaction_rows += 1
+            return
+
+        rows.append(
+            {
+                "ingredient_id": ingredient,
+                "input_drug_names": sorted_join(ingredient_input_names.get(ingredient, set())),
+                "source_input_rxcuis": sorted_join(ingredient_input_rxcuis.get(ingredient, set())),
+                "source_match_methods": sorted_join(ingredient_match_methods.get(ingredient, set())),
+                "source_combo_input_drug_names": sorted_join(ingredient_combo_input_names.get(ingredient, set())),
+                "source_co_ingredient_ids": sorted_join(ingredient_co_ingredient_ids.get(ingredient, set())),
+                "source_co_ingredient_names": sorted_join(
+                    ingredient_name.get(other_id, "")
+                    for other_id in ingredient_co_ingredient_ids.get(ingredient, set())
+                ),
+                "ingredient_name": ingredient_name.get(ingredient, ""),
+                "effect_meddra_id": effect,
+                "effect_name": effect_name_value,
+                "label_section_group": section_group if has_label_support else "",
+                "label_section_label": ONSIDES_SECTION_GROUP_LABELS.get(section_group, "") if has_label_support else "",
+                "label_section_codes": (
+                    sorted_join(effect_section_codes.get(section_group, {}).get(effect, set()))
+                    if has_label_support
+                    else ""
+                ),
+                "product_count": len(ingredient_products.get(ingredient, set())),
+                "label_count": label_count,
+                "labels_with_effect_count": supported_labels,
+                "label_support_ratio": f"{support_ratio:.6f}",
+                "in_offsides": str(in_offsides).lower(),
+                "offsides_supporting_rows": off.supporting_rows if off else 0,
+                "offsides_prr": "" if not off or off.prr is None else f"{off.prr:.6f}",
+                "offsides_prr_error": "" if not off or off.prr_error is None else f"{off.prr_error:.6f}",
+                "offsides_mean_reporting_frequency": (
+                    "" if not off or off.mean_reporting_frequency is None else f"{off.mean_reporting_frequency:.6f}"
+                ),
+                "ensemble_confidence_score": f"{ensemble_score:.6f}",
+                "evidence_tier": evidence_tier(has_label_support, in_offsides),
+            }
+        )
+
     for ingredient in sorted(selected_ingredients, key=_meddra_sort_key):
         labels_for_ingredient = ingredient_labels.get(ingredient, set())
         label_count = len(labels_for_ingredient)
-        label_effect_set = ingredient_label_effects.get(ingredient, set())
         offsides_effect_set = ingredient_offsides_effects.get(ingredient, set())
-        pair_effects = label_effect_set | offsides_effect_set
-        ingredient_has_evidence[ingredient] = bool(pair_effects)
+        grouped_label_effects = {
+            group: ingredient_label_effects.get(group, {}).get(ingredient, set())
+            for group in onsides_section_groups
+        }
+        labeled_effects_union: Set[str] = set()
+        for effects in grouped_label_effects.values():
+            labeled_effects_union.update(effects)
+        ingredient_has_evidence[ingredient] = bool(labeled_effects_union or offsides_effect_set)
 
-        if not pair_effects:
+        if not ingredient_has_evidence[ingredient]:
             continue
 
-        for effect in sorted(pair_effects, key=_meddra_sort_key):
-            supported_labels = len(labels_for_ingredient & effect_labels.get(effect, set()))
-            support_ratio = (supported_labels / label_count) if label_count else 0.0
+        for section_group in onsides_section_groups:
+            for effect in sorted(grouped_label_effects.get(section_group, set()), key=_meddra_sort_key):
+                append_effect_row(
+                    ingredient=ingredient,
+                    effect=effect,
+                    labels_for_ingredient=labels_for_ingredient,
+                    label_count=label_count,
+                    section_group=section_group,
+                    has_label_support=True,
+                )
 
-            off = offsides_stats.get((ingredient, effect))
-            in_offsides = off is not None
-            has_label_support = supported_labels > 0
-            ensemble_score = compute_ensemble_confidence(
-                label_support_ratio=support_ratio,
-                has_label_support=has_label_support,
-                off=off,
-                in_offsides=in_offsides,
-            )
-
-            effect_name_value = effect_name.get(effect, "")
-            if not effect_name_value and off and off.condition_name:
-                effect_name_value = off.condition_name
-
-            rows.append(
-                {
-                    "ingredient_id": ingredient,
-                    "input_drug_names": sorted_join(ingredient_input_names.get(ingredient, set())),
-                    "source_input_rxcuis": sorted_join(ingredient_input_rxcuis.get(ingredient, set())),
-                    "source_match_methods": sorted_join(ingredient_match_methods.get(ingredient, set())),
-                    "source_combo_input_drug_names": sorted_join(
-                        ingredient_combo_input_names.get(ingredient, set())
-                    ),
-                    "source_co_ingredient_ids": sorted_join(ingredient_co_ingredient_ids.get(ingredient, set())),
-                    "source_co_ingredient_names": sorted_join(
-                        ingredient_name.get(other_id, "")
-                        for other_id in ingredient_co_ingredient_ids.get(ingredient, set())
-                    ),
-                    "ingredient_name": ingredient_name.get(ingredient, ""),
-                    "effect_meddra_id": effect,
-                    "effect_name": effect_name_value,
-                    "product_count": len(ingredient_products.get(ingredient, set())),
-                    "label_count": label_count,
-                    "labels_with_effect_count": supported_labels,
-                    "label_support_ratio": f"{support_ratio:.6f}",
-                    "in_offsides": str(in_offsides).lower(),
-                    "offsides_supporting_rows": off.supporting_rows if off else 0,
-                    "offsides_prr": "" if not off or off.prr is None else f"{off.prr:.6f}",
-                    "offsides_prr_error": "" if not off or off.prr_error is None else f"{off.prr_error:.6f}",
-                    "offsides_mean_reporting_frequency": (
-                        "" if not off or off.mean_reporting_frequency is None else f"{off.mean_reporting_frequency:.6f}"
-                    ),
-                    "ensemble_confidence_score": f"{ensemble_score:.6f}",
-                    "evidence_tier": evidence_tier(has_label_support, in_offsides),
-                }
+        for effect in sorted(offsides_effect_set - labeled_effects_union, key=_meddra_sort_key):
+            append_effect_row(
+                ingredient=ingredient,
+                effect=effect,
+                labels_for_ingredient=labels_for_ingredient,
+                label_count=label_count,
+                section_group="",
+                has_label_support=False,
             )
 
     tier_priority = {"both": 0, "label_only": 1, "offsides_only": 2, "neither": 3}
     rows.sort(
         key=lambda r: (
             tier_priority.get(r["evidence_tier"], 99),
+            section_group_priority.get(r.get("label_section_group") or "", 99),
             -float(r["ensemble_confidence_score"]),
             -float(r["label_support_ratio"]),
             _meddra_sort_key(r["ingredient_id"]),
@@ -913,6 +1159,9 @@ def build_report(
         "ingredient_name",
         "effect_meddra_id",
         "effect_name",
+        "label_section_group",
+        "label_section_label",
+        "label_section_codes",
         "product_count",
         "label_count",
         "labels_with_effect_count",
@@ -978,6 +1227,8 @@ def build_report(
     neither = sum(1 for r in rows if r["evidence_tier"] == "neither")
     ingredients_with_evidence = sum(1 for i in selected_ingredients if ingredient_has_evidence.get(i, False))
     print(f"Wrote {len(rows)} rows to: {output_csv}")
+    print(f"Skipped non-reaction effect rows: {skipped_non_reaction_rows}")
+    print(f"Skipped rows without a usable effect name: {skipped_blank_effect_name_rows}")
     print(f"Evidence tiers: both={both}, label_only={label_only}, offsides_only={offsides_only}, neither={neither}")
     print(
         f"Resolved ingredients with evidence: {ingredients_with_evidence} / {len(selected_ingredients)}"
@@ -1055,6 +1306,15 @@ def parse_args() -> argparse.Namespace:
         default=20.0,
         help="Timeout in seconds for each RxNav API request when --rxnav-fallback is enabled.",
     )
+    parser.add_argument(
+        "--onsides-section-groups",
+        type=str,
+        default=",".join(ONSIDES_SECTION_GROUP_ORDER),
+        help=(
+            "Comma-separated OnSIDES section groups to include. "
+            f"Choices: {', '.join(ONSIDES_SECTION_GROUP_ORDER)}."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -1072,6 +1332,7 @@ def main() -> None:
         drug_name_column=args.drug_name_column,
         use_rxnav_fallback=args.rxnav_fallback,
         rxnav_timeout=args.rxnav_timeout,
+        onsides_section_groups=normalize_onsides_section_groups(args.onsides_section_groups),
     )
 
 

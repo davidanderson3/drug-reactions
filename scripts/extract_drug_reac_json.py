@@ -7,13 +7,14 @@ import os
 import pickle
 import sys
 import time
+from pathlib import Path
 
 from _drug_matching import (
     iter_rxnorm_lookup_terms,
     resolve_drug_list_to_ingredients,
     resolve_drug_row_ingredient_ids,
 )
-from _paths import repo_path
+from _paths import default_mrconso_path, repo_path
 from _source_requirements import require_sources, warn_missing_sources
 
 
@@ -596,7 +597,7 @@ def main():
     )
     parser.add_argument(
         "--mrconso",
-        default="/Users/andersondm2/2025AB/META/MRCONSO.RRF",
+        default=default_mrconso_path(),
         help="Path to UMLS MRCONSO.RRF",
     )
     parser.add_argument(
