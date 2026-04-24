@@ -9,13 +9,16 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 from map_drug_effect_pairs_snomed import (  # noqa: E402
     DEFAULT_PUBMEDBERT_THRESHOLD,
     canonical_standard_snomed_code,
+    collect_codes_for_term,
     derived_text_lookup_cache_path,
     empty_ohdsi_relationship_sets,
+    local_umls_query_terms,
     local_umls_codes_for_effect_name,
     load_snomed_metadata,
     lookup_map_backed_codes,
     manual_direct_meddra_map_alias,
     manual_meddra_parent_fallback,
+    manual_preferred_snomed_override,
     mapping_quality_rating_from_score,
     normalize_snomed_by_cui_entries,
     retained_pubmedbert_codes,
@@ -92,7 +95,7 @@ class MapDrugEffectPairsSnomedTests(unittest.TestCase):
         self.assertEqual(codes, {"29857009"})
         self.assertEqual(name_by_code, {"29857009": "Postprocedural swelling"})
 
-    def test_local_umls_codes_accept_reordered_name_match_with_one_extra_token(self):
+    def test_local_umls_codes_reject_arbitrary_extra_content(self):
         import map_drug_effect_pairs_snomed as mod
 
         original = mod.local_umls_top_snomed_candidates
@@ -121,8 +124,8 @@ class MapDrugEffectPairsSnomedTests(unittest.TestCase):
         finally:
             mod.local_umls_top_snomed_candidates = original
 
-        self.assertEqual(codes, {"248132003"})
-        self.assertEqual(name_by_code, {"248132003": "Craving for food or drink"})
+        self.assertEqual(codes, set())
+        self.assertEqual(name_by_code, {})
 
     def test_local_umls_codes_reject_non_clinical_candidates(self):
         import map_drug_effect_pairs_snomed as mod
@@ -170,53 +173,114 @@ class MapDrugEffectPairsSnomedTests(unittest.TestCase):
         finally:
             mod.local_umls_top_snomed_candidates = original
 
-        self.assertEqual(codes, {"126859007"})
-        self.assertEqual(name_by_code, {"126859007": "Neoplasm of pancreas"})
+        self.assertEqual(codes, set())
+        self.assertEqual(name_by_code, {})
 
-    def test_manual_meddra_parent_fallback_for_underdose_variants(self):
-        self.assertEqual(
-            manual_meddra_parent_fallback("10074904", "Accidental underdose"),
-            {"parent_code": "10057362", "parent_term": "Underdose"},
-        )
-        self.assertEqual(
-            manual_meddra_parent_fallback("", "Intentional underdose"),
-            {"parent_code": "10057362", "parent_term": "Underdose"},
-        )
-        self.assertEqual(
-            manual_meddra_parent_fallback("10084406", "Product dose omission issue"),
-            {"parent_code": "10057362", "parent_term": "Underdose"},
+    def test_local_umls_query_terms_include_general_and_umls_synonym_variants(self):
+        import map_drug_effect_pairs_snomed as mod
+
+        original = mod.load_umls_long_word_query_synonyms
+        try:
+            mod.load_umls_long_word_query_synonyms = lambda _path: {"glycosylate": ["glycated"]}
+            terms = local_umls_query_terms(
+                "Glycosylated haemoglobin decreased",
+                "/tmp/fake-mrconso.rrf",
+            )
+        finally:
+            mod.load_umls_long_word_query_synonyms = original
+
+        self.assertIn("Glycosylated hemoglobin decreased", terms)
+        self.assertIn("Glycosylated haemoglobin below reference range", terms)
+        self.assertIn("Glycated haemoglobin decreased", terms)
+
+    def test_local_umls_query_terms_include_two_word_windows_for_three_word_terms(self):
+        terms = local_umls_query_terms("Severe injection site reaction")
+
+        self.assertIn("Severe injection", terms)
+        self.assertIn("injection site", terms)
+        self.assertIn("site reaction", terms)
+
+    def test_local_umls_codes_can_search_multiple_queries(self):
+        import map_drug_effect_pairs_snomed as mod
+
+        original = mod.local_umls_top_snomed_candidates
+        original_terms = mod.local_umls_query_terms
+        try:
+            seen_terms = []
+
+            def fake_local_umls_query_terms(effect_name, mrconso_path=""):
+                return [effect_name, "Postprocedural swelling"]
+
+            def fake_local_umls_top_snomed_candidates(term, *args, **kwargs):
+                seen_terms.append(term)
+                if term == "Postprocedural swelling":
+                    return [{"code": "29857009", "name": "Postprocedural swelling"}]
+                return []
+
+            mod.local_umls_query_terms = fake_local_umls_query_terms
+            mod.local_umls_top_snomed_candidates = fake_local_umls_top_snomed_candidates
+            name_by_code = {}
+            codes = local_umls_codes_for_effect_name(
+                "Post procedural swelling",
+                known_snomed_codes={"29857009"},
+                name_by_code=name_by_code,
+                concept_metadata_by_code={
+                    "29857009": {
+                        "concept_class_id": "Clinical Finding",
+                        "standard_concept": "S",
+                        "invalid_reason": "",
+                    }
+                },
+                standard_replacement_by_code={},
+                search_url="http://localhost:3000/api/search",
+                limit=3,
+                timeout_seconds=2.0,
+                mrconso_path="/tmp/fake-mrconso.rrf",
+            )
+        finally:
+            mod.local_umls_query_terms = original_terms
+            mod.local_umls_top_snomed_candidates = original
+
+        self.assertEqual(seen_terms, ["Post procedural swelling", "Postprocedural swelling"])
+        self.assertEqual(codes, {"29857009"})
+        self.assertEqual(name_by_code, {"29857009": "Postprocedural swelling"})
+
+    def test_collect_codes_for_term_uses_british_to_us_spelling_variant_for_string_lookup(self):
+        string_codes, cui_codes = collect_codes_for_term(
+            "Diarrhoea",
+            "diarrhoea",
+            "",
+            "",
+            {"12345"},
+            {"diarrhea": {"12345"}},
+            {},
+            {},
+            {},
+            {},
+            {},
+            {},
         )
 
-    def test_manual_meddra_parent_fallback_for_injection_site_injury(self):
-        self.assertEqual(
-            manual_meddra_parent_fallback("10066083", "Injection site injury"),
-            {"parent_code": "10022095", "parent_term": "Injection site reaction"},
-        )
-        self.assertEqual(
-            manual_meddra_parent_fallback("", "Injection site injury"),
-            {"parent_code": "10022095", "parent_term": "Injection site reaction"},
-        )
+        self.assertEqual(string_codes, {"12345"})
+        self.assertEqual(cui_codes, set())
 
-    def test_manual_meddra_parent_fallback_does_not_include_device_issue_variants(self):
+    def test_manual_meddra_parent_fallbacks_are_disabled(self):
+        self.assertIsNone(manual_meddra_parent_fallback("10074904", "Accidental underdose"))
+        self.assertIsNone(manual_meddra_parent_fallback("", "Intentional underdose"))
+        self.assertIsNone(manual_meddra_parent_fallback("10066083", "Injection site injury"))
+
+    def test_manual_direct_meddra_map_aliases_are_disabled(self):
         self.assertIsNone(manual_meddra_parent_fallback("10012587", "Device leakage"))
         self.assertIsNone(manual_meddra_parent_fallback("10063829", "Device malfunction"))
         self.assertIsNone(
             manual_meddra_parent_fallback("10068945", "Incorrect dose administered by device")
         )
-
-    def test_manual_direct_meddra_map_alias_for_device_issue_variants(self):
-        self.assertEqual(
-            manual_direct_meddra_map_alias("10012587", "Device leakage"),
-            {"code": "10056871", "term": "Device failure"},
+        self.assertIsNone(manual_direct_meddra_map_alias("10012587", "Device leakage"))
+        self.assertIsNone(manual_direct_meddra_map_alias("10063829", "Device malfunction"))
+        self.assertIsNone(
+            manual_direct_meddra_map_alias("10068945", "Incorrect dose administered by device")
         )
-        self.assertEqual(
-            manual_direct_meddra_map_alias("10063829", "Device malfunction"),
-            {"code": "10056871", "term": "Device failure"},
-        )
-        self.assertEqual(
-            manual_direct_meddra_map_alias("10068945", "Incorrect dose administered by device"),
-            {"code": "10056871", "term": "Device failure"},
-        )
+        self.assertEqual(manual_preferred_snomed_override("10049238", "Food aversion"), "")
 
     def test_load_snomed_metadata_filters_nonstandard_and_invalid_codes(self):
         name_by_code, lexical_forms_by_code, known_snomed_codes = load_snomed_metadata(
@@ -290,7 +354,7 @@ class MapDrugEffectPairsSnomedTests(unittest.TestCase):
         cache_path = derived_text_lookup_cache_path("/tmp/mrconso_cache.pkl.gz")
         self.assertTrue(cache_path.endswith("_text_lookups_v3.pkl.gz"))
 
-    def test_lookup_map_backed_codes_uses_manual_parent_when_variant_unmapped(self):
+    def test_lookup_map_backed_codes_does_not_use_manual_parent_when_variant_unmapped(self):
         meddra_map_codes, snomed_map_codes, ohdsi_relationship_codes, fallback = lookup_map_backed_codes(
             "10074904",
             "Accidental underdose",
@@ -299,10 +363,10 @@ class MapDrugEffectPairsSnomedTests(unittest.TestCase):
             {},
         )
 
-        self.assertEqual(meddra_map_codes, {"448152000"})
+        self.assertEqual(meddra_map_codes, set())
         self.assertEqual(snomed_map_codes, set())
         self.assertEqual(ohdsi_relationship_codes, empty_ohdsi_relationship_sets())
-        self.assertEqual(fallback, {"parent_code": "10057362", "parent_term": "Underdose"})
+        self.assertIsNone(fallback)
 
     def test_lookup_map_backed_codes_keeps_direct_specific_mapping(self):
         meddra_map_codes, snomed_map_codes, ohdsi_relationship_codes, fallback = lookup_map_backed_codes(
@@ -318,7 +382,7 @@ class MapDrugEffectPairsSnomedTests(unittest.TestCase):
         self.assertEqual(ohdsi_relationship_codes, empty_ohdsi_relationship_sets())
         self.assertIsNone(fallback)
 
-    def test_lookup_map_backed_codes_uses_direct_alias_before_parent_fallback(self):
+    def test_lookup_map_backed_codes_does_not_use_direct_alias_before_parent_fallback(self):
         meddra_map_codes, snomed_map_codes, ohdsi_relationship_codes, fallback = lookup_map_backed_codes(
             "10012587",
             "Device leakage",
@@ -327,12 +391,12 @@ class MapDrugEffectPairsSnomedTests(unittest.TestCase):
             {},
         )
 
-        self.assertEqual(meddra_map_codes, {"1156074004"})
-        self.assertEqual(snomed_map_codes, {"1156074004"})
+        self.assertEqual(meddra_map_codes, set())
+        self.assertEqual(snomed_map_codes, set())
         self.assertEqual(ohdsi_relationship_codes, empty_ohdsi_relationship_sets())
         self.assertIsNone(fallback)
 
-    def test_lookup_map_backed_codes_maps_product_dose_omission_issue_to_underdose(self):
+    def test_lookup_map_backed_codes_does_not_map_product_dose_omission_issue_to_underdose(self):
         meddra_map_codes, snomed_map_codes, ohdsi_relationship_codes, fallback = lookup_map_backed_codes(
             "10084406",
             "Product dose omission issue",
@@ -341,12 +405,12 @@ class MapDrugEffectPairsSnomedTests(unittest.TestCase):
             {},
         )
 
-        self.assertEqual(meddra_map_codes, {"448152000"})
+        self.assertEqual(meddra_map_codes, set())
         self.assertEqual(snomed_map_codes, set())
         self.assertEqual(ohdsi_relationship_codes, empty_ohdsi_relationship_sets())
-        self.assertEqual(fallback, {"parent_code": "10057362", "parent_term": "Underdose"})
+        self.assertIsNone(fallback)
 
-    def test_lookup_map_backed_codes_maps_injection_site_injury_to_injection_site_reaction(self):
+    def test_lookup_map_backed_codes_does_not_map_injection_site_injury_to_injection_site_reaction(self):
         meddra_map_codes, snomed_map_codes, ohdsi_relationship_codes, fallback = lookup_map_backed_codes(
             "10066083",
             "Injection site injury",
@@ -355,10 +419,10 @@ class MapDrugEffectPairsSnomedTests(unittest.TestCase):
             {},
         )
 
-        self.assertEqual(meddra_map_codes, {"95376002"})
-        self.assertEqual(snomed_map_codes, {"95376002"})
+        self.assertEqual(meddra_map_codes, set())
+        self.assertEqual(snomed_map_codes, set())
         self.assertEqual(ohdsi_relationship_codes, empty_ohdsi_relationship_sets())
-        self.assertEqual(fallback, {"parent_code": "10022095", "parent_term": "Injection site reaction"})
+        self.assertIsNone(fallback)
 
 if __name__ == "__main__":
     unittest.main()

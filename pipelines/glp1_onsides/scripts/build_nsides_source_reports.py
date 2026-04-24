@@ -1,1 +1,0 @@
-../../../scripts/build_nsides_source_reports.py

@@ -143,11 +143,19 @@ class LocalUmlsSearchTests(unittest.TestCase):
             ],
         )
 
-    def test_candidate_name_matches_term_allows_reordered_tokens_with_one_extra_token(self):
-        self.assertTrue(
+    def test_candidate_name_matches_term_rejects_arbitrary_extra_content(self):
+        self.assertFalse(
             candidate_name_matches_term(
                 "Food craving",
                 "Craving for food or drink",
+            )
+        )
+
+    def test_candidate_name_matches_term_allows_generic_clinical_suffix(self):
+        self.assertTrue(
+            candidate_name_matches_term(
+                "Hypersensitivity",
+                "Hypersensitivity reaction",
             )
         )
 
@@ -156,6 +164,30 @@ class LocalUmlsSearchTests(unittest.TestCase):
             candidate_name_matches_term(
                 "Food craving",
                 "Craving for food or drink during night",
+            )
+        )
+
+    def test_candidate_name_matches_term_allows_collapsed_spacing_variant(self):
+        self.assertTrue(
+            candidate_name_matches_term(
+                "Post procedural swelling",
+                "Postprocedural swelling",
+            )
+        )
+
+    def test_candidate_name_matches_term_allows_missing_generic_test_token(self):
+        self.assertTrue(
+            candidate_name_matches_term(
+                "Intraocular pressure test abnormal",
+                "Abnormal intraocular pressure",
+            )
+        )
+
+    def test_candidate_name_matches_term_does_not_apply_derivational_stemming_to_short_words(self):
+        self.assertFalse(
+            candidate_name_matches_term(
+                "Gas pain",
+                "Gassy pain",
             )
         )
 

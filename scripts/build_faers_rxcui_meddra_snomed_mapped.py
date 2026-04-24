@@ -16,7 +16,7 @@ from map_drug_effect_pairs_snomed import (
 )
 
 CANONICAL_GLP1_OUTPUT_BASENAMES = {
-    "glp1_target_faers_mapped.tsv",
+    "faers_glp1_report_mapped.csv",
     "faers_glp1_rxcui_meddra_snomed_pairs_mapped.tsv",
 }
 

@@ -18,6 +18,7 @@ def parse_args():
     parser.add_argument("--in", dest="in_path", required=True, help="Input JSON candidate spec path")
     parser.add_argument("--out", dest="out_path", required=True, help="Output JSON path")
     parser.add_argument("--batch-size", type=int, default=64, help="Embedding batch size")
+    parser.add_argument("--top-k", type=int, default=1, help="How many top reranked candidates to return per row")
     return parser.parse_args()
 
 
@@ -88,7 +89,7 @@ def main():
         term_vector = vectors.get(term)
         if not term_vector:
             continue
-        best = None
+        scored_candidates = []
         for candidate in spec.get("candidates") or []:
             name = (candidate.get("name") or "").strip()
             candidate_vector = vectors.get(name)
@@ -97,8 +98,8 @@ def main():
             semantic_score = cosine(term_vector, candidate_vector)
             lexical_score = float(candidate.get("lexical_score") or 0.0)
             combined_score = 0.7 * semantic_score + 0.3 * lexical_score
-            if best is None or combined_score > best["combined_score"]:
-                best = {
+            scored_candidates.append(
+                {
                     "row_index": spec["row_index"],
                     "term": term,
                     "code": candidate.get("code") or "",
@@ -107,8 +108,11 @@ def main():
                     "lexical_score": round(float(lexical_score), 6),
                     "combined_score": round(float(combined_score), 6),
                 }
-        if best is not None:
-            results.append(best)
+            )
+        scored_candidates.sort(
+            key=lambda item: (-item["combined_score"], -item["semantic_score"], -item["lexical_score"], item["name"], item["code"])
+        )
+        results.extend(scored_candidates[: max(1, args.top_k)])
 
     Path(args.out_path).write_text(json.dumps(results), encoding="utf-8")
 

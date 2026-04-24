@@ -9,27 +9,43 @@ import math
 import pickle
 import re
 import subprocess
-from collections import defaultdict
+import sys
+from collections import Counter, defaultdict
+from functools import lru_cache
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
 
+from _cache_utils import load_or_build_gzip_pickle
+from _light_stemming import light_stem_token
 from _paths import (
     default_mrconso_path,
     default_mrrel_path,
     default_snomed_snapshot_root,
     repo_path,
 )
+from _pubmedbert_semantic import (
+    default_pubmedbert_model_path,
+    default_pubmedbert_python_path,
+    pubmedbert_available,
+    rerank_candidate_specs_with_pubmedbert,
+)
 from _local_umls_search import (
     DEFAULT_LOCAL_UMLS_SEARCH_URL,
+    candidate_name_matches_term,
     local_umls_top_snomed_candidates,
+)
+from map_drug_effect_pairs_snomed import (
+    manual_direct_meddra_map_alias,
+    manual_meddra_parent_fallback,
 )
 from suggest_unmapped_snomed import (
     build_concepts_by_code,
     candidate_cache_dependencies,
     collect_term_candidates,
+    configure_csv_limits,
     load_meddra_parent_index_cached,
     load_snomed_candidates_cached,
     suggest_from_meddra_parents,
@@ -38,6 +54,7 @@ from suggest_unmapped_snomed import (
 
 
 REPORT_TITLE = "MedDRA-SNOMED Mapping Summary - Drug Labels and Offsides"
+DEFAULT_PROGRESS_EVERY = 25
 UNMATCHED_EXAMPLE_COUNT = 20
 MANUAL_UNMATCHED_SECTION_PATH = repo_path(
     "nSIDES for REAL-KG",
@@ -68,7 +85,6 @@ MAPPING_SOURCE_COLUMNS = [
 ]
 SUMMARY_MAPPING_SOURCE_COLUMNS = [
     *MAPPING_SOURCE_COLUMNS,
-    ("mdr_parent_fallback", "MedDRA parent fallback suggestions"),
 ]
 REPORT_SECTION_COLUMNS = [
     *MAPPING_SOURCE_COLUMNS,
@@ -154,8 +170,9 @@ PREFERRED_MAPPING_ALGORITHM_HTML = "\n".join(
             "remain. If no clear winner exists after that, multiple preferred codes are retained.</p>"
         ),
         (
-            "<p>MedDRA parent fallback suggestions are calculated separately for unmapped drug-effect pairs and are shown in "
-            "their own section. They do not overwrite <code>preferred_mapping_codes</code>.</p>"
+            "<p>MedDRA parent fallback suggestions do not overwrite <code>preferred_mapping_codes</code> and are no "
+            "longer counted as source coverage. Instead, broader MedDRA-parent candidates can be merged into the "
+            "All Unmatched MedDRA Codes shortlist before semantic reranking.</p>"
         ),
         (
             "<p>After the direct map and text-derived signals are assembled, the pipeline can optionally apply "
@@ -193,8 +210,16 @@ REACTION_KIND_LABELS = {
     "postmarketing": "Postmarketing reactions",
 }
 TOP_FAERS_REACTIONS_PER_INGREDIENT = 10
+MIN_TOP_FAERS_EXPOSED_CASES = 10
 WORST_MAPPING_EXAMPLE_COUNT = 20
 UNMATCHED_RECOVERY_EXAMPLE_COUNT = 15
+UNMATCHED_MIN_CANDIDATE_COUNT = 3
+UNMATCHED_DISPLAY_LEXICAL_THRESHOLD = 0.40
+UNMATCHED_TOP_CANDIDATE_COUNT = 5
+UNMATCHED_PUBMEDBERT_PROMOTE_COUNT = 3
+UNMATCHED_MDR_PARENT_MIN_SCORE = 0.35
+UNMATCHED_TOP_CANDIDATE_HEADER = f"Top {UNMATCHED_TOP_CANDIDATE_COUNT} SNOMED candidate names"
+UNMATCHED_CHOICE_NOTES_COLUMN = "selection_notes"
 UNMATCHED_RECOVERY_BLOCKED_PHRASES = (
     "education",
     "assessment",
@@ -209,6 +234,17 @@ UNMATCHED_RECOVERY_BLOCKED_PHRASES = (
     "diet",
     "at risk",
     "people with",
+    "not given",
+    "dose declined",
+)
+UNMATCHED_RECOVERY_BLOCKED_PREFIXES = (
+    "ability to ",
+    "able to ",
+    "administration ",
+    "advice to ",
+    "consent given ",
+    "questionnaire ",
+    "rating scale ",
 )
 UNMATCHED_RECOVERY_BLOCKED_EXTRA_TOKENS = {
     "congenital",
@@ -217,6 +253,141 @@ UNMATCHED_RECOVERY_BLOCKED_EXTRA_TOKENS = {
     "newborn",
     "neonatal",
 }
+UNMATCHED_CANDIDATE_GENERIC_OVERLAP_TOKENS = {
+    "administration",
+    "administered",
+    "decrease",
+    "decreased",
+    "error",
+    "issue",
+    "label",
+    "increase",
+    "increased",
+    "product",
+    "products",
+    "response",
+    "schedule",
+    "therapy",
+    "therapeutic",
+    "use",
+    "used",
+}
+UNMATCHED_CANDIDATE_BLOCKED_EXACT_NAMES = {
+    "decreased by",
+    "increased by",
+}
+QUERY_SYNONYM_MIN_TOKEN_LENGTH = 7
+QUERY_SYNONYM_MIN_REPLACEMENT_LENGTH = 4
+QUERY_SYNONYM_UMLS_MAX_PER_TOKEN = 3
+QUERY_SYNONYM_GENERAL_MAX_PER_TOKEN = 2
+QUERY_SYNONYM_MAX_VARIANTS_PER_TERM = 8
+GENERAL_THESAURUS_QUERY_SYNONYMS = {
+    "abnormal": ("irregular", "atypical"),
+    "coldness": ("cold", "chill"),
+    "discomfort": ("pain", "unease"),
+    "disturbance": ("disorder", "problem"),
+    "fluctuation": ("variation", "instability"),
+    "impairment": ("disorder", "loss"),
+    "independence": ("autonomy",),
+    "interrupted": ("stopped", "disrupted"),
+    "sensitive": ("sensitivity", "reactive"),
+    "sensitivity": ("sensitive", "reactivity"),
+    "streaking": ("streak",),
+    "storage": ("preservation",),
+    "therapeutic": ("treatment",),
+    "warmth": ("heat", "warming"),
+    "wasting": ("atrophy",),
+}
+UNMATCHED_SELECTION_LEARNING_MIN_TOKEN_LENGTH = 4
+UNMATCHED_SELECTION_TOKEN_WEIGHT = 0.12
+UNMATCHED_SELECTION_PAIR_WEIGHT = 0.32
+UNMATCHED_SELECTION_EXACT_WEIGHT = 3.0
+PRODUCT_EVENT_STRATEGY_CATEGORY = "Product / medication-use event"
+PRODUCT_EVENT_REWRITE_REPLACEMENTS = (
+    ("product", "medication"),
+    ("product", "drug"),
+)
+PRODUCT_EVENT_DOMAIN_TOKENS = {
+    "administered",
+    "administration",
+    "complaint",
+    "communication",
+    "contamination",
+    "counterfeit",
+    "device",
+    "dispensing",
+    "dispensed",
+    "dose",
+    "drug",
+    "error",
+    "exposure",
+    "indication",
+    "label",
+    "medication",
+    "needle",
+    "omission",
+    "overdose",
+    "prescribed",
+    "prescription",
+    "route",
+    "schedule",
+    "site",
+    "storage",
+    "substitution",
+    "titration",
+    "underdose",
+}
+PRODUCT_EVENT_SHARED_TOKEN_EXCLUSIONS = {
+    "extra",
+    "inappropriate",
+    "issue",
+    "product",
+    "suspected",
+    "use",
+    "wrong",
+}
+QUERY_VARIANT_STOP_WORDS = {
+    "a",
+    "an",
+    "and",
+    "as",
+    "at",
+    "by",
+    "due",
+    "for",
+    "from",
+    "in",
+    "of",
+    "off",
+    "on",
+    "or",
+    "the",
+    "to",
+    "use",
+    "with",
+    "without",
+}
+BRITISH_TO_AMERICAN_QUERY_REPLACEMENTS = (
+    (r"\bhaemoglobin\b", "hemoglobin"),
+    (r"\bhaematocrit\b", "hematocrit"),
+    (r"\boedema\b", "edema"),
+    (r"\bfoetal\b", "fetal"),
+    (r"\bpaediatric\b", "pediatric"),
+    (r"\banaemia\b", "anemia"),
+    (r"\btumour\b", "tumor"),
+    (r"\boesophageal\b", "esophageal"),
+    (r"\bdiarrhoea\b", "diarrhea"),
+)
+MEDICAL_CONDITION_QUERY_PATTERNS = (
+    re.compile(
+        r"^(?P<base>.+?)\s+due\s+to\s+(?:a\s+)?general medical condition(?:\s*,\s*(?P<subtype>.+?))?$",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?P<base>.+?)\s+due\s+to\s+medical condition(?:\s*,\s*(?P<subtype>.+?))?$",
+        flags=re.IGNORECASE,
+    ),
+)
 REACTION_KIND_TOOLTIPS = {
     "Common clinical-trial reactions": "Reactions explicitly presented in the label as common adverse reactions or in main adverse-reaction tables.",
     "Other clinical-trial reactions": "Other clinically relevant reactions described in section 6 trial text, but not clearly framed as the main common-adverse-reaction list.",
@@ -243,7 +414,6 @@ EXCLUDED_DAILYMED_SET_IDS = {
 HIDDEN_PRODUCT_CONTEXT_TERMS = ("insulin", "metformin")
 DEFAULT_RXNORM_PRODUCT_CACHE_PATH = repo_path("outputs", "cache", "rxnorm_product_details.csv")
 RXNORM_API_BASE = "https://rxnav.nlm.nih.gov/REST"
-UNMATCHED_LOCAL_UMLS_TOP_N = 10
 DEFAULT_LOCAL_UMLS_REPORT_SEARCH_LIMIT = 25
 DEFAULT_LOCAL_UMLS_REPORT_TIMEOUT = 2.0
 
@@ -251,6 +421,12 @@ DEFAULT_LOCAL_UMLS_REPORT_TIMEOUT = 2.0
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Build an HTML summary report for drug_effect_pairs_snomed.csv."
+    )
+    parser.add_argument(
+        "--progress-every",
+        type=int,
+        default=DEFAULT_PROGRESS_EVERY,
+        help="Emit a progress log every N unmatched concepts while building unmatched candidate details. Use 0 to disable periodic row logs.",
     )
     parser.add_argument(
         "--in",
@@ -359,6 +535,15 @@ def parse_args():
         help="Timeout in seconds for local UMLS search requests used in the report.",
     )
     parser.add_argument(
+        "--local-umls-only-min-confidence-score",
+        type=float,
+        default=0.0,
+        help=(
+            "Report-stage floor for retained mappings supported only by Local UMLS search. "
+            "Rows below this score are treated as unmatched before candidate generation."
+        ),
+    )
+    parser.add_argument(
         "--snapshot-root",
         default=default_snomed_snapshot_root(),
         help="SNOMED CT RF2 Snapshot root directory for MedDRA parent fallback analysis.",
@@ -388,6 +573,47 @@ def parse_args():
         type=float,
         default=0.75,
         help="Minimum MedDRA parent fallback score required for retention.",
+    )
+    parser.add_argument(
+        "--unmatched-choice-out",
+        default="",
+        help="Optional TSV path for saving manual unmatched-candidate selections.",
+    )
+    parser.add_argument(
+        "--reuse-existing-unmatched-candidates",
+        action="store_true",
+        help=(
+            "Reuse candidate rows already present in the existing unmatched-choice TSV and "
+            "generate new candidates only for currently unmatched MedDRA concepts missing from that file."
+        ),
+    )
+    parser.add_argument(
+        "--unmatched-candidate-reranker",
+        choices=("off", "auto", "pubmedbert"),
+        default="auto",
+        help="Optional reranker for the All Unmatched Pairs candidate list.",
+    )
+    parser.add_argument(
+        "--pubmedbert-python",
+        default=str(default_pubmedbert_python_path()),
+        help="Python executable for the local PubMedBERT reranker.",
+    )
+    parser.add_argument(
+        "--pubmedbert-model",
+        default=str(default_pubmedbert_model_path()),
+        help="Local PubMedBERT-family model directory used for unmatched candidate reranking.",
+    )
+    parser.add_argument(
+        "--unmatched-pubmedbert-candidate-limit",
+        type=int,
+        default=24,
+        help="Maximum number of unmatched candidates per term to send to PubMedBERT.",
+    )
+    parser.add_argument(
+        "--unmatched-mdr-parent-min-score",
+        type=float,
+        default=UNMATCHED_MDR_PARENT_MIN_SCORE,
+        help="Minimum MedDRA parent fallback score required before adding a broader-parent candidate to the unmatched shortlist.",
     )
     return parser.parse_args()
 
@@ -428,9 +654,22 @@ def escape(value):
     return html.escape(str(value), quote=True)
 
 
+def progress_log(message):
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"[progress {timestamp}] {message}", file=sys.stderr, flush=True)
+
+
 def format_value(value, fallback="(blank)"):
     value = (value or "").strip()
     return value if value else fallback
+
+
+def format_float_value(value, decimals=1, fallback="(blank)"):
+    parsed = parse_float(value)
+    if parsed is None:
+        text = (value or "").strip()
+        return text if text else fallback
+    return f"{parsed:.{decimals}f}"
 
 
 def has_value(row, column_name):
@@ -633,9 +872,9 @@ def collected_example_rows(collector, evidence_column):
     return rows
 
 
-def source_support_summary(row):
+def source_support_summary(row, include_manual_parent_fallback=True):
     if row_uses_manual_parent_fallback_retained_mapping(row):
-        return "MedDRA parent fallback suggestion"
+        return "MedDRA parent fallback suggestion" if include_manual_parent_fallback else ""
     labels = []
     for source_key, label in MAPPING_SOURCE_COLUMNS:
         if source_key not in DIRECT_SOURCE_COLUMNS:
@@ -668,6 +907,66 @@ def direct_mapping_source_keys(row):
         for source_key, _label in MAPPING_SOURCE_COLUMNS
         if row_matches_mapping_source(row, source_key)
     ]
+
+
+def preferred_mapping_names(row):
+    return parse_code_list(row.get("preferred_mapping_strings"))
+
+
+def local_umls_only_preferred_mapping_is_exactish(row):
+    effect_name = format_value(row.get("effect_name"), "")
+    names = preferred_mapping_names(row)
+    if not effect_name or not names:
+        return False
+    return any(candidate_name_matches_term(effect_name, name) for name in names)
+
+
+def apply_local_umls_only_confidence_floor(rows, min_score):
+    try:
+        threshold = float(min_score or 0.0)
+    except (TypeError, ValueError):
+        threshold = 0.0
+    if threshold <= 0.0:
+        threshold = 0.0
+
+    adjusted_rows = []
+    adjusted_concepts = set()
+    adjusted_row_count = 0
+    for row in rows:
+        direct_keys = direct_mapping_source_keys(row)
+        score = parse_float(row.get("meddra_snomed_mapping_confidence_score")) or 0.0
+        should_demote = False
+        demotion_reason = ""
+        if has_value(row, "preferred_mapping_codes") and direct_keys == ["umls_api_codes"]:
+            if score < threshold:
+                should_demote = True
+                demotion_reason = (
+                    "Local UMLS-only retained mapping below confidence floor "
+                    f"{threshold:.2f} (original {score:.2f})"
+                )
+            elif not local_umls_only_preferred_mapping_is_exactish(row):
+                should_demote = True
+                demotion_reason = (
+                    "Local UMLS-only retained mapping failed exact-ish preferred-label check "
+                    f"(preferred={format_value(row.get('preferred_mapping_strings'), '')})"
+                )
+        if should_demote:
+            adjusted = dict(row)
+            adjusted["preferred_mapping_codes"] = ""
+            adjusted["preferred_mapping_strings"] = ""
+            adjusted["meddra_snomed_mapping_confidence"] = "none"
+            adjusted["meddra_snomed_mapping_confidence_score"] = "0.00"
+            adjusted["meddra_snomed_mapping_quality_rating"] = ""
+            adjusted["meddra_snomed_mapping_confidence_basis"] = f"Cleared in report stage: {demotion_reason}"
+            adjusted_rows.append(adjusted)
+            adjusted_row_count += 1
+            adjusted_concepts.add(meddra_concept_key(row))
+            continue
+        adjusted_rows.append(row)
+
+    return adjusted_rows, adjusted_row_count, len(
+        {concept_key for concept_key in adjusted_concepts if concept_key != ("", "")}
+    )
 
 
 def render_confidence_summary_table(rows):
@@ -724,8 +1023,6 @@ def render_worst_mappings_section(rows, ingredient_column, limit):
         "mapping_confidence_score",
         "mapping_quality_rating",
         "supporting_drug_rows",
-        "supporting_sources",
-        "mapping_basis",
     ]
     table_rows = []
     for row in ranked_rows:
@@ -742,8 +1039,6 @@ def render_worst_mappings_section(rows, ingredient_column, limit):
                 format_value(row.get("meddra_snomed_mapping_confidence_score")),
                 format_value(mapping_quality_rating_value(row)),
                 format_value(row.get("supporting_drug_rows")),
-                format_value(source_support_summary(row)),
-                format_value(row.get("meddra_snomed_mapping_confidence_basis")),
             ]
         )
         table_rows.append(cells)
@@ -927,6 +1222,13 @@ def render_code_cell(header, value):
             f"<div class=\"matching-source-line\"><code>{escape(line)}</code></div>"
             for line in lines
         )
+    if header == UNMATCHED_TOP_CANDIDATE_HEADER:
+        lines = [part.strip() for part in text.splitlines() if part.strip()]
+        if not lines:
+            return escape(text)
+        return "".join(f"<div>{escape(line)}</div>" for line in lines)
+    if header in {"How to interpret", "likely_reason_no_match"}:
+        return escape(text)
     if header not in {"source_codes", "preferred_mapping_codes", "mdr_parent_snomed_code"}:
         return f"<code>{escape(text)}</code>"
     codes = parse_code_list(text)
@@ -1640,30 +1942,110 @@ def render_matched_drug_summary_table(drug_summaries, total_rows, ingredient_col
     return "\n".join(items)
 
 
-def faers_reaction_rank_key(row):
-    return (
-        -(parse_float(row.get("max_multiple_of_avg")) or 0.0),
-        -(parse_float(row.get("max_incidence_per_1000")) or 0.0),
-        -(parse_int(row.get("faers_case_count")) or 0),
-        -(parse_float(row.get("meddra_snomed_mapping_confidence_score")) or 0.0),
-        format_value(row.get("effect_name")),
-    )
+def faers_metric_desc_key(value):
+    return (value is None, -(value or 0.0))
 
 
-def build_top_faers_reactions_by_ingredient(rows, ingredient_column):
+def format_ratio_value(value, decimals=2, fallback="NA"):
+    if value is None:
+        return fallback
+    if math.isinf(value):
+        return "Inf"
+    return f"{value:.{decimals}f}"
+
+
+def build_top_faers_reaction_stats(rows, ingredient_column):
     grouped = defaultdict(list)
+    ingredient_exposure_counts = {}
+    reaction_case_totals = defaultdict(int)
+
     for row in rows:
         ingredient_name = (row.get(ingredient_column) or "").strip()
         effect_name = (row.get("effect_name") or "").strip()
         if not ingredient_name or not effect_name:
             continue
         grouped[ingredient_name].append(row)
+        reaction_case_totals[effect_name] += parse_int(row.get("faers_case_count")) or 0
+        exposure_count = parse_int(row.get("faers_exposed_case_count")) or 0
+        current_exposure = ingredient_exposure_counts.get(ingredient_name)
+        if current_exposure is None or exposure_count > current_exposure:
+            ingredient_exposure_counts[ingredient_name] = exposure_count
+
+    total_exposed_case_count = sum(ingredient_exposure_counts.values())
     ranked = {}
     for ingredient_name, ingredient_rows in grouped.items():
-        ranked[ingredient_name] = sorted(ingredient_rows, key=faers_reaction_rank_key)[
-            :TOP_FAERS_REACTIONS_PER_INGREDIENT
-        ]
+        ingredient_exposed_case_count = ingredient_exposure_counts.get(ingredient_name) or 0
+        other_exposed_case_count = max(total_exposed_case_count - ingredient_exposed_case_count, 0)
+        enriched_rows = []
+        for row in ingredient_rows:
+            faers_case_count = parse_int(row.get("faers_case_count")) or 0
+            effect_name = (row.get("effect_name") or "").strip()
+            ingredient_incidence_per_1000 = None
+            if ingredient_exposed_case_count > 0:
+                ingredient_incidence_per_1000 = faers_case_count / ingredient_exposed_case_count * 1000.0
+
+            other_faers_case_count = max(reaction_case_totals.get(effect_name, 0) - faers_case_count, 0)
+            other_glp1_incidence_per_1000 = None
+            if other_exposed_case_count > 0:
+                other_glp1_incidence_per_1000 = other_faers_case_count / other_exposed_case_count * 1000.0
+
+            incidence_ratio_vs_rest = None
+            if other_exposed_case_count > 0:
+                if other_faers_case_count == 0:
+                    incidence_ratio_vs_rest = math.inf if faers_case_count > 0 else None
+                elif ingredient_incidence_per_1000 is not None and other_glp1_incidence_per_1000:
+                    incidence_ratio_vs_rest = ingredient_incidence_per_1000 / other_glp1_incidence_per_1000
+
+            enriched_row = dict(row)
+            enriched_row["ingredient_incidence_per_1000"] = ingredient_incidence_per_1000
+            enriched_row["other_glp1_incidence_per_1000"] = other_glp1_incidence_per_1000
+            enriched_row["incidence_ratio_vs_rest"] = incidence_ratio_vs_rest
+            enriched_row["ingredient_exposed_case_count"] = ingredient_exposed_case_count
+            enriched_row["other_glp1_exposed_case_count"] = other_exposed_case_count
+            enriched_row["other_glp1_faers_case_count"] = other_faers_case_count
+            enriched_rows.append(enriched_row)
+
+        selected_rows = sorted(
+            enriched_rows,
+            key=lambda row: (
+                -(parse_int(row.get("faers_case_count")) or 0),
+                *faers_metric_desc_key(row.get("incidence_ratio_vs_rest")),
+                *faers_metric_desc_key(row.get("ingredient_incidence_per_1000")),
+                -(parse_float(row.get("meddra_snomed_mapping_confidence_score")) or 0.0),
+                format_value(row.get("effect_name")),
+            ),
+        )[:TOP_FAERS_REACTIONS_PER_INGREDIENT]
+        ranked[ingredient_name] = sorted(
+            selected_rows,
+            key=lambda row: (
+                *faers_metric_desc_key(row.get("incidence_ratio_vs_rest")),
+                *faers_metric_desc_key(row.get("ingredient_incidence_per_1000")),
+                -(parse_int(row.get("faers_case_count")) or 0),
+                -(parse_float(row.get("meddra_snomed_mapping_confidence_score")) or 0.0),
+                format_value(row.get("effect_name")),
+            ),
+        )
     return ranked
+
+
+def build_top_faers_reactions_by_ingredient(rows, ingredient_column):
+    return build_top_faers_reaction_stats(rows, ingredient_column)
+
+
+def top_faers_exclusion_note(excluded_ingredients):
+    if not excluded_ingredients:
+        return ""
+    if len(excluded_ingredients) == 1:
+        ingredient_name = excluded_ingredients[0]
+        return (
+            f"<p>For <code>{escape(ingredient_name)}</code>, there were too few reports for meaningful analysis, "
+            "so it was excluded from the table.</p>"
+        )
+    ingredient_list = ", ".join(f"<code>{escape(name)}</code>" for name in excluded_ingredients)
+    return (
+        f"<p>The following ingredients had too few reports for meaningful analysis and were excluded from the table: "
+        f"{ingredient_list}.</p>"
+    )
 
 
 def render_top_faers_reactions_table(rows, ingredient_column):
@@ -1671,10 +2053,11 @@ def render_top_faers_reactions_table(rows, ingredient_column):
         "<section id=\"top-faers-reactions\">",
         "<h2>Most Relevant Reactions By Ingredient</h2>",
         (
-            "<p>For each ingredient, reactions are ranked by <code>Relative to avg</code> descending, then by maximum "
-            "incidence per 1,000 exposed cases, then by FAERS case count. <code>Relative to avg</code> can be unstable "
-            "for rare reactions because the denominator is the reaction's overall average incidence across the GLP-1 "
-            "FAERS subset.</p>"
+            "<p><code>Estimated incidence ratio compared to other GLP-1s</code> is computed as the reaction's "
+            "incidence within one ingredient divided by that same reaction's incidence across the other GLP-1 "
+            "ingredients combined. <code>Inf</code> means there were no comparator cases in the rest of the GLP-1 "
+            "subset. This ranking heuristic is provisional and should be reviewed before being treated as a stable "
+            "comparative estimate.</p>"
         ),
     ]
     if not ingredient_column:
@@ -1688,17 +2071,36 @@ def render_top_faers_reactions_table(rows, ingredient_column):
         items.append("</section>")
         return "\n".join(items)
 
+    filtered_ranked = {}
+    excluded_ingredients = []
+    for ingredient_name, ingredient_rows in sorted(ranked.items(), key=lambda item: item[0].lower()):
+        exposure_value = ingredient_rows[0].get("ingredient_exposed_case_count")
+        exposure_count = exposure_value if isinstance(exposure_value, int) else (parse_int(exposure_value) or 0)
+        if exposure_count < MIN_TOP_FAERS_EXPOSED_CASES:
+            excluded_ingredients.append(ingredient_name)
+            continue
+        filtered_ranked[ingredient_name] = ingredient_rows
+
+    exclusion_note = top_faers_exclusion_note(excluded_ingredients)
+    if exclusion_note:
+        items.append(exclusion_note)
+
+    if not filtered_ranked:
+        items.append("<p><em>No reactions available.</em></p>")
+        items.append("</section>")
+        return "\n".join(items)
+
     items.extend(
         [
             "<table>",
             (
                 "<thead><tr><th>Ingredient</th><th>Reaction</th><th>FAERS cases</th>"
-                "<th>Max incidence / 1,000</th><th>Relative to avg</th><th>Preferred mapping</th></tr></thead>"
+                "<th>Estimated incidence ratio compared to other GLP-1s</th><th>Preferred mapping</th></tr></thead>"
             ),
             "<tbody>",
         ]
     )
-    for ingredient_name, ingredient_rows in sorted(ranked.items(), key=lambda item: item[0].lower()):
+    for ingredient_name, ingredient_rows in filtered_ranked.items():
         rowspan_attr = f" rowspan=\"{len(ingredient_rows)}\"" if len(ingredient_rows) > 1 else ""
         for index, row in enumerate(ingredient_rows):
             row_class = " class=\"top-reaction-subrow\"" if index > 0 else ""
@@ -1710,15 +2112,13 @@ def render_top_faers_reactions_table(rows, ingredient_column):
                 if has_value(row, "preferred_mapping_codes")
                 else "<em>Unmapped</em>"
             )
-            max_incidence = (row.get("max_incidence_per_1000") or "").strip()
-            relative_to_avg = (row.get("max_multiple_of_avg") or "").strip()
+            incidence_ratio = format_ratio_value(row.get("incidence_ratio_vs_rest"), decimals=2)
             items.append(
                 f"<tr{row_class}>"
                 f"{first_cell}"
                 f"<td><code>{escape(row.get('effect_name') or '')}</code></td>"
                 f"<td>{escape((row.get('faers_case_count') or '').strip() or '0')}</td>"
-                f"<td>{escape(max_incidence or '(blank)')}</td>"
-                f"<td>{escape(relative_to_avg or '(blank)')}</td>"
+                f"<td>{escape(incidence_ratio)}</td>"
                 f"<td>{preferred_mapping}</td>"
                 "</tr>"
             )
@@ -2054,7 +2454,11 @@ def render_examples_html(headers, rows):
             (
                 f"<th class=\"matching-sources-column\">{escape(header)}</th>"
                 if header == "Matching sources"
-                else f"<th>{escape(header)}</th>"
+                else (
+                    f"<th class=\"unmatched-candidates-column\">{escape(header)}</th>"
+                    if header == UNMATCHED_TOP_CANDIDATE_HEADER
+                    else f"<th>{escape(header)}</th>"
+                )
             )
             for header in headers
         )
@@ -2068,7 +2472,11 @@ def render_examples_html(headers, rows):
                 (
                     f"<td class=\"matching-sources-cell\">{render_code_cell(header, value)}</td>"
                     if header == "Matching sources"
-                    else f"<td>{render_code_cell(header, value)}</td>"
+                    else (
+                        f"<td class=\"unmatched-candidates-cell\">{render_code_cell(header, value)}</td>"
+                        if header == UNMATCHED_TOP_CANDIDATE_HEADER
+                        else f"<td>{render_code_cell(header, value)}</td>"
+                    )
                 )
                 for header, value in zip(headers, row)
             )
@@ -2090,11 +2498,11 @@ def render_mdr_parent_examples_html(headers, grouped_rows):
     return "\n".join(sections)
 
 
-def render_mapping_source_summary_table(mapping_source_counts, total_rows, mapping_source_unique_counts):
+def render_mapping_source_summary_table(mapping_source_counts, total_concepts, mapping_source_unique_counts):
     rows = [
         "<table>",
         (
-            "<thead><tr><th>Mapping source</th><th>Total pairs</th><th>Share of total</th>"
+            "<thead><tr><th>Mapping source</th><th>Total MedDRA concepts</th><th>Share of total</th>"
             "<th>Only-source contribution</th></tr></thead>"
         ),
         "<tbody>",
@@ -2103,12 +2511,12 @@ def render_mapping_source_summary_table(mapping_source_counts, total_rows, mappi
         count = mapping_source_counts[source_key]
         if count == 0:
             continue
-        share = f"{(count / total_rows * 100):.1f}%" if total_rows else "0.0%"
+        share = f"{(count / total_concepts * 100):.1f}%" if total_concepts else "0.0%"
         if source_key == "mdr_parent_fallback":
             unique_html = "<em>n/a</em>"
         else:
             unique_count = mapping_source_unique_counts[source_key]
-            unique_share = f"{(unique_count / total_rows * 100):.1f}%" if total_rows else "0.0%"
+            unique_share = f"{(unique_count / total_concepts * 100):.1f}%" if total_concepts else "0.0%"
             unique_html = f"{unique_count} ({escape(unique_share)})"
         rows.append(
             "<tr>"
@@ -2188,9 +2596,28 @@ def render_combined_mapping_examples_table(
         for row in sampled_rows:
             add_row(row)
 
+    retained_mdr_parent_rows = [
+        row for row in all_rows if row_uses_manual_parent_fallback_retained_mapping(row)
+    ]
+    for row in pick_rows(
+        retained_mdr_parent_rows,
+        example_count,
+        "mdr_parent_fallback",
+        ingredient_column,
+        evidence_column,
+    ):
+        add_row(row)
+
     if not rows:
         return "<p><em>No mapping examples available.</em></p>"
     return render_examples_html(headers, rows)
+
+
+def meddra_concept_key(row):
+    return (
+        (row.get("effect_meddra_id") or "").strip(),
+        (row.get("effect_name") or "").strip(),
+    )
 
 
 def render_mdr_parent_fallback_examples_table(rows, example_count, ingredient_column, evidence_column):
@@ -2596,6 +3023,9 @@ def html_document_prefix(title):
         ".reaction-bucket__coverage { font-weight: 600; white-space: nowrap; }",
         ".reaction-bucket__examples { min-width: 0; }",
         ".matching-sources-column, .matching-sources-cell { width: 18rem; min-width: 18rem; white-space: normal; }",
+        ".unmatched-candidates-column, .unmatched-candidates-cell { width: 28rem; min-width: 28rem; white-space: normal; }",
+        ".candidate-name + .candidate-name { margin-top: 0.35rem; padding-top: 0.35rem; border-top: 1px solid #e8dfcc; }",
+        ".empty { color: #857d72; font-style: italic; }",
         ".matching-source-line + .matching-source-line { margin-top: 0.2rem; }",
         "a, a:visited, a:hover, a:active { color: #1f5e3b; text-decoration: none; }",
         ".product-note { color: #6b665d; font-size: 0.92em; white-space: nowrap; }",
@@ -2934,28 +3364,16 @@ UNMATCHED_REASON_EXPLANATIONS = {
         "generic SNOMED concept when the MedDRA label is too nonspecific."
     ),
 }
-
-
-def render_unmatched_reason_glossary_html(categories):
-    if not categories:
-        return ""
-
-    items = []
-    for category in categories:
-        explanation = UNMATCHED_REASON_EXPLANATIONS.get(category)
-        if not explanation:
-            continue
-        items.append(f"<li><strong>{html.escape(category)}</strong>: {html.escape(explanation)}</li>")
-    if not items:
-        return ""
-    return "\n".join(
-        [
-            "<p>How to interpret these buckets:</p>",
-            "<ul>",
-            *items,
-            "</ul>",
-        ]
-    )
+UNMATCHED_REASON_SHORT_LABELS = {
+    "Lexical / representation gap": "Lexical / representation gap",
+    "Product / medication-use event": "Product / medication-use event",
+    "Laboratory / result expression": "Laboratory / result expression",
+    "Infection specificity gap": "Infection specificity gap",
+    "Compound site / lesion wording": "Compound site / lesion wording",
+    "Phrasing / spelling variant mismatch": "Phrasing / spelling mismatch",
+    "Functional-status wording": "Functional-status wording",
+    "Broad umbrella diagnosis": "Broad umbrella diagnosis",
+}
 
 
 def render_unmatched_reason_summary_html(total_unmatched_rows, unmatched_rows):
@@ -2985,10 +3403,10 @@ def render_unmatched_reason_summary_html(total_unmatched_rows, unmatched_rows):
                 category,
                 str(len(rows)),
                 share,
+                UNMATCHED_REASON_EXPLANATIONS.get(category, ""),
                 ", ".join(unique_terms) if unique_terms else "(blank)",
             ]
         )
-    displayed_categories = [row[0] for row in summary_rows]
 
     return "\n".join(
         [
@@ -3000,10 +3418,9 @@ def render_unmatched_reason_summary_html(total_unmatched_rows, unmatched_rows):
                 "unmatched MedDRA wording, not source-provided labels.</p>"
             ),
             render_examples_html(
-                ["Reason class", "Rows", "Share of unmatched", "Example terms"],
+                ["Reason class", "Rows", "Share of unmatched", "How to interpret", "Example terms"],
                 summary_rows,
             ),
-            render_unmatched_reason_glossary_html(displayed_categories),
             "</section>",
         ]
     )
@@ -3024,8 +3441,614 @@ def load_cached_snomed_candidate_index(cache_path):
     return candidates
 
 
+def load_umls_snomed_candidates(mrconso_path):
+    configure_csv_limits()
+    concepts = {}
+    token_df = Counter()
+
+    with open(mrconso_path, "r", encoding="latin-1", errors="replace", newline="") as handle:
+        reader = csv.reader(handle, delimiter="|")
+        for row in reader:
+            if len(row) < 17:
+                continue
+            if row[1] != "ENG":
+                continue
+            if row[11] not in {"SNOMEDCT_US", "SNOMEDCT"}:
+                continue
+            if row[16] and row[16] != "N":
+                continue
+            code = (row[13] or "").strip()
+            term = (row[14] or "").strip()
+            tty = (row[12] or "").strip()
+            if not code or not term:
+                continue
+
+            concept = concepts.setdefault(
+                code,
+                {
+                    "code": code,
+                    "name": "",
+                    "preferred_name": "",
+                    "names": [],
+                },
+            )
+            if tty == "PT" and not concept["preferred_name"]:
+                concept["preferred_name"] = term
+            elif tty == "FN" and not concept["name"]:
+                concept["name"] = term
+            concept["names"].append(term)
+
+    by_token = defaultdict(set)
+    for concept_id, concept in concepts.items():
+        preferred_name = concept["preferred_name"] or concept["name"]
+        names = []
+        seen_names = set()
+        if preferred_name:
+            seen_names.add(preferred_name)
+            names.append(preferred_name)
+        for name in concept["names"]:
+            if not name or name in seen_names:
+                continue
+            seen_names.add(name)
+            names.append(name)
+        concept["name"] = preferred_name or (names[0] if names else "")
+        concept["names"] = names[:12]
+        token_union = set()
+        for name in concept["names"]:
+            for token in set(tokenize(name)):
+                token_df[token] += 1
+                token_union.add(token)
+        concept["token_union"] = token_union
+        for token in token_union:
+            by_token[token].add(concept_id)
+
+    concept_count = len(concepts)
+    idf = {
+        token: math.log((concept_count + 1) / (df + 1)) + 1.0
+        for token, df in token_df.items()
+    }
+    return concepts, idf, by_token
+
+
+def load_report_snomed_candidate_index(args):
+    cache_path = getattr(args, "candidate_cache", "") if args else ""
+    candidate_index = load_cached_snomed_candidate_index(cache_path)
+    if candidate_index:
+        return candidate_index
+    if not args or not cache_path:
+        return None
+
+    mrconso = Path(getattr(args, "mrconso", "")).expanduser() if getattr(args, "mrconso", "") else None
+    if mrconso is None or not mrconso.exists():
+        return None
+
+    try:
+        payload = load_or_build_gzip_pickle(
+            cache_path,
+            [str(mrconso)],
+            lambda: {"candidates": load_umls_snomed_candidates(str(mrconso))},
+        )
+    except OSError:
+        return None
+    candidates = payload.get("candidates") if isinstance(payload, dict) else None
+    if not isinstance(candidates, tuple) or len(candidates) != 3:
+        return None
+    return candidates
+
+
+def unmatched_candidate_lookup_key(row):
+    return (
+        format_value(row.get("effect_meddra_id"), ""),
+        format_value(row.get("effect_name"), ""),
+    )
+
+
+def all_unmatched_ingredient_header(ingredient_column):
+    if not ingredient_column:
+        return ""
+    header = ingredient_column_header(ingredient_column)
+    if header == "Drug":
+        return "Drugs"
+    return header
+
+
+def unmatched_choice_row_key(effect_meddra_id, effect_name):
+    return json.dumps(
+        [
+            format_value(effect_meddra_id, ""),
+            format_value(effect_name, ""),
+        ],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    )
+
+
+def default_query_synonym_cache_path():
+    return repo_path("outputs", "cache", "umls_long_word_query_synonyms.pkl.gz")
+
+
+def query_synonym_token_key(token):
+    normalized = normalized_query_variant_token(token)
+    if not normalized:
+        return ""
+    return light_stem_token(normalized)
+
+
+def query_synonym_surface_token(token, min_length=QUERY_SYNONYM_MIN_TOKEN_LENGTH):
+    normalized = re.sub(r"[^a-z0-9]+", "", (token or "").lower())
+    if len(normalized) < int(min_length or 0):
+        return ""
+    if not normalized or normalized in QUERY_VARIANT_STOP_WORDS:
+        return ""
+    return normalized
+
+
+def load_umls_long_word_query_synonyms(mrconso_path):
+    mrconso = Path(mrconso_path).expanduser() if mrconso_path else None
+    if mrconso is None or not mrconso.exists():
+        return {}
+    cache_path = default_query_synonym_cache_path()
+
+    def build():
+        configure_csv_limits()
+        by_cui = defaultdict(set)
+        with mrconso.open("r", encoding="latin-1", errors="replace", newline="") as handle:
+            reader = csv.reader(handle, delimiter="|")
+            for row in reader:
+                if len(row) < 17:
+                    continue
+                if row[1] != "ENG":
+                    continue
+                if row[16] and row[16] != "N":
+                    continue
+                cui = (row[0] or "").strip()
+                term = query_synonym_surface_token(
+                    row[14] or "",
+                    min_length=QUERY_SYNONYM_MIN_REPLACEMENT_LENGTH,
+                )
+                if not cui or not term:
+                    continue
+                by_cui[cui].add(term)
+
+        synonym_counts = defaultdict(Counter)
+        for terms in by_cui.values():
+            if len(terms) < 2:
+                continue
+            for source in terms:
+                if not query_synonym_surface_token(source):
+                    continue
+                source_key = query_synonym_token_key(source)
+                if not source_key:
+                    continue
+                for target in terms:
+                    if target == source:
+                        continue
+                    synonym_counts[source_key][target] += 1
+
+        return {
+            "synonyms": {
+                key: [
+                    token
+                    for token, _count in sorted(
+                        counts.items(),
+                        key=lambda item: (-item[1], abs(len(item[0]) - len(key)), item[0]),
+                    )[:QUERY_SYNONYM_UMLS_MAX_PER_TOKEN]
+                ]
+                for key, counts in synonym_counts.items()
+            }
+        }
+
+    try:
+        payload = load_or_build_gzip_pickle(
+            cache_path,
+            [str(mrconso), str(Path(__file__).resolve()), repo_path("scripts", "_light_stemming.py")],
+            build,
+        )
+    except OSError:
+        return {}
+    synonyms = payload.get("synonyms") if isinstance(payload, dict) else None
+    return synonyms if isinstance(synonyms, dict) else {}
+
+
+def general_thesaurus_query_synonyms_for_token(token):
+    key = query_synonym_token_key(token)
+    if not key:
+        return []
+    candidates = []
+    seen = set()
+    for source_key in (normalized_query_variant_token(token), key):
+        for synonym in GENERAL_THESAURUS_QUERY_SYNONYMS.get(source_key, ()):
+            surface = query_synonym_surface_token(
+                synonym,
+                min_length=QUERY_SYNONYM_MIN_REPLACEMENT_LENGTH,
+            )
+            if not surface or surface in seen:
+                continue
+            seen.add(surface)
+            candidates.append(surface)
+            if len(candidates) >= QUERY_SYNONYM_GENERAL_MAX_PER_TOKEN:
+                return candidates
+    return candidates
+
+
+def replace_query_term_token(parts, index, replacement):
+    updated = list(parts)
+    original = updated[index]
+    if original.isupper():
+        replacement = replacement.upper()
+    elif original[:1].isupper():
+        replacement = replacement.capitalize()
+    updated[index] = replacement
+    return " ".join(updated)
+
+
+def long_word_synonym_query_specs(effect_name, mrconso_path=""):
+    normalized = " ".join((effect_name or "").split())
+    if not normalized:
+        return []
+    parts = normalized.split()
+    umls_synonyms = load_umls_long_word_query_synonyms(mrconso_path)
+    specs = []
+    seen = set()
+
+    def add(term, source):
+        term = " ".join((term or "").split())
+        if not term:
+            return
+        key = (term.lower(), source)
+        if key in seen:
+            return
+        seen.add(key)
+        specs.append({"term": term, "source": source})
+
+    for index, part in enumerate(parts):
+        surface = query_synonym_surface_token(part)
+        if not surface:
+            continue
+        lookup_key = query_synonym_token_key(surface)
+        if not lookup_key:
+            continue
+        for synonym in umls_synonyms.get(lookup_key, ()):
+            if synonym.lower() == surface.lower():
+                continue
+            add(replace_query_term_token(parts, index, synonym), "umls_word_synonym_query")
+        for synonym in general_thesaurus_query_synonyms_for_token(surface):
+            if synonym.lower() == surface.lower():
+                continue
+            add(replace_query_term_token(parts, index, synonym), "general_thesaurus_query")
+            if (
+                len(parts) == 2
+                and index == 0
+                and synonym.endswith(("ity", "ness", "tion", "sion", "ment"))
+            ):
+                add(f"{parts[1]} {synonym}", "general_thesaurus_query")
+        if len(specs) >= QUERY_SYNONYM_MAX_VARIANTS_PER_TERM:
+            break
+    return specs[:QUERY_SYNONYM_MAX_VARIANTS_PER_TERM]
+
+
+def unmatched_candidate_query_specs(row):
+    effect_code = format_value(row.get("effect_meddra_id"), "")
+    effect_name = format_value(row.get("effect_name"), "")
+    if not effect_name:
+        return []
+
+    seen = set()
+    specs = []
+
+    def add_spec(term, source, priority_bonus=0.0):
+        normalized_term = format_value(term, "")
+        if not normalized_term:
+            return
+        key = normalized_term.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        specs.append(
+            {
+                "term": normalized_term,
+                "source": source,
+                "priority_bonus": float(priority_bonus or 0.0),
+            }
+        )
+
+    add_spec(effect_name, "effect_name", 0.0)
+    alias = manual_direct_meddra_map_alias(effect_code, effect_name)
+    if alias:
+        add_spec(alias.get("term"), "manual_alias", -0.55)
+    parent = manual_meddra_parent_fallback(effect_code, effect_name)
+    if parent:
+        add_spec(parent.get("parent_term"), "manual_parent", -0.35)
+    return specs
+
+
+def normalized_query_variant_token(token):
+    return re.sub(r"^[^a-z0-9]+|[^a-z0-9]+$", "", (token or "").lower())
+
+
+def drop_one_word_query_terms(term):
+    normalized = " ".join((term or "").split())
+    parts = normalized.split()
+    if len(parts) < 3:
+        return []
+    variants = []
+    seen = set()
+    for index, part in enumerate(parts):
+        normalized_token = normalized_query_variant_token(part)
+        if not normalized_token or normalized_token in QUERY_VARIANT_STOP_WORDS:
+            continue
+        remaining_parts = parts[:index] + parts[index + 1 :]
+        remaining_non_stop = [
+            candidate
+            for candidate in remaining_parts
+            if normalized_query_variant_token(candidate)
+            and normalized_query_variant_token(candidate) not in QUERY_VARIANT_STOP_WORDS
+        ]
+        if len(remaining_non_stop) < 2:
+            continue
+        variant = " ".join(remaining_parts)
+        key = variant.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        variants.append(variant)
+    return variants
+
+
+def american_spelling_query_term(term):
+    updated = " ".join((term or "").split())
+    if not updated:
+        return ""
+    for pattern, replacement in BRITISH_TO_AMERICAN_QUERY_REPLACEMENTS:
+        updated = re.sub(pattern, replacement, updated, flags=re.IGNORECASE)
+    return updated
+
+
+def unmatched_candidate_strategy(row):
+    category, _reason = classify_no_match_reason(row)
+    if category == PRODUCT_EVENT_STRATEGY_CATEGORY:
+        return "product_event"
+    return "default"
+
+
+def product_event_rewrite_terms(effect_name):
+    normalized = " ".join((effect_name or "").split())
+    lower = normalized.lower()
+    rewrites = []
+
+    def add(term):
+        term = " ".join((term or "").split())
+        if term and term.lower() != lower and term not in rewrites:
+            rewrites.append(term)
+
+    for source, target in PRODUCT_EVENT_REWRITE_REPLACEMENTS:
+        if source in lower:
+            add(lower.replace(source, target))
+
+    if "off label" in lower or "unapproved indication" in lower:
+        add("off-label medication use")
+        add("drug used for unapproved indication")
+    if "dose omission" in lower:
+        add("drug dose omission")
+    if "extra dose" in lower:
+        add("extra medication dose administered")
+    if "inappropriate schedule" in lower:
+        add("wrong medication schedule")
+        add("wrong administration schedule")
+    if "product label confusion" in lower:
+        add("drug label confusion")
+    if "communication issue" in lower:
+        add("medication communication issue")
+    if "storage error" in lower:
+        add("medication storage error")
+    if "use complaint" in lower:
+        add("medication complaint")
+    if "counterfeit product" in lower:
+        add("counterfeit medication")
+    if "administered at inappropriate site" in lower:
+        add("wrong administration site")
+    if "device use issue" in lower:
+        add("device use error")
+    return rewrites
+
+
+def medical_condition_rewrite_terms(effect_name):
+    normalized = " ".join((effect_name or "").split())
+    rewrites = []
+
+    def add(term):
+        term = " ".join(re.sub(r"\btype\b", "", term or "", flags=re.IGNORECASE).split())
+        if term and term.lower() != normalized.lower() and term not in rewrites:
+            rewrites.append(term)
+
+    for pattern in MEDICAL_CONDITION_QUERY_PATTERNS:
+        match = pattern.match(normalized)
+        if not match:
+            continue
+        base_term = " ".join((match.group("base") or "").split())
+        subtype_term = " ".join((match.group("subtype") or "").split())
+        add(base_term)
+        if subtype_term:
+            add(subtype_term)
+            if base_term and base_term.lower().endswith("disorder"):
+                add(f"{subtype_term} due to medical condition")
+        break
+    return rewrites
+
+
+def unmatched_candidate_query_specs_for_row(row, strategy, args=None):
+    specs = list(unmatched_candidate_query_specs(row))
+    effect_name = format_value(row.get("effect_name"), "")
+    seen = {spec["term"].lower() for spec in specs}
+
+    for variant in drop_one_word_query_terms(effect_name):
+        key = variant.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        specs.append(
+            {
+                "term": variant,
+                "source": "drop_one_word_query",
+                "priority_bonus": -0.20,
+            }
+        )
+
+    spelling_candidates = [effect_name, *drop_one_word_query_terms(effect_name)]
+    for candidate_term in spelling_candidates:
+        spelling_variant = american_spelling_query_term(candidate_term)
+        if not spelling_variant or spelling_variant.lower() == candidate_term.lower():
+            continue
+        key = spelling_variant.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        specs.append(
+            {
+                "term": spelling_variant,
+                "source": "us_spelling_query",
+                "priority_bonus": -0.18,
+            }
+        )
+
+    for synonym_spec in long_word_synonym_query_specs(effect_name, getattr(args, "mrconso", "") if args else ""):
+        key = synonym_spec["term"].lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        specs.append(
+            {
+                "term": synonym_spec["term"],
+                "source": synonym_spec["source"],
+                "priority_bonus": -0.16 if synonym_spec["source"] == "umls_word_synonym_query" else -0.12,
+            }
+        )
+
+    for term in medical_condition_rewrite_terms(effect_name):
+        key = term.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        specs.append(
+            {
+                "term": term,
+                "source": "medical_condition_rewrite",
+                "priority_bonus": -0.28,
+            }
+        )
+
+    if strategy != "product_event":
+        return specs
+
+    for term in product_event_rewrite_terms(effect_name):
+        key = term.lower()
+        if key not in seen:
+            seen.add(key)
+            specs.append(
+                {
+                    "term": term,
+                    "source": "product_event_rewrite",
+                    "priority_bonus": -0.45,
+                }
+            )
+    return specs
+
+
+def unmatched_candidate_has_meaningful_overlap(term, candidate_name):
+    if candidate_name_matches_term(term, candidate_name):
+        return True
+    term_tokens = {
+        token
+        for token in tokenize(term)
+        if token and token not in UNMATCHED_CANDIDATE_GENERIC_OVERLAP_TOKENS
+    }
+    candidate_tokens = {
+        token
+        for token in tokenize(candidate_name)
+        if token and token not in UNMATCHED_CANDIDATE_GENERIC_OVERLAP_TOKENS
+    }
+    shared_tokens = term_tokens & candidate_tokens
+    if len(shared_tokens) >= 2:
+        return True
+    return any(len(token) >= 5 for token in shared_tokens)
+
+
+def unmatched_candidate_is_overly_general(term, candidate_name):
+    normalized_candidate = " ".join((candidate_name or "").lower().split())
+    if normalized_candidate in UNMATCHED_CANDIDATE_BLOCKED_EXACT_NAMES:
+        return True
+
+    term_word_tokens = re.findall(r"[a-z0-9]+", " ".join((term or "").lower().split()))
+    candidate_word_tokens = re.findall(r"[a-z0-9]+", normalized_candidate)
+    if len(term_word_tokens) >= 2 and len(candidate_word_tokens) == 1:
+        return True
+    return False
+
+
+def product_event_candidate_allowed(query_term, candidate_name):
+    if candidate_name_matches_term(query_term, candidate_name):
+        return True
+    query_tokens = {
+        token
+        for token in tokenize(query_term)
+        if token
+        and token not in UNMATCHED_CANDIDATE_GENERIC_OVERLAP_TOKENS
+        and token not in PRODUCT_EVENT_SHARED_TOKEN_EXCLUSIONS
+    }
+    candidate_tokens = {
+        token
+        for token in tokenize(candidate_name)
+        if token
+        and token not in UNMATCHED_CANDIDATE_GENERIC_OVERLAP_TOKENS
+        and token not in PRODUCT_EVENT_SHARED_TOKEN_EXCLUSIONS
+    }
+    shared_tokens = query_tokens & candidate_tokens
+    if len(shared_tokens) < 2:
+        return False
+    if not (candidate_tokens & PRODUCT_EVENT_DOMAIN_TOKENS):
+        return False
+    return True
+
+
+def unmatched_candidate_pubmedbert_mode(args):
+    return (getattr(args, "unmatched_candidate_reranker", "off") or "off").strip().lower()
+
+
+def unmatched_candidate_pubmedbert_enabled(args):
+    if not args:
+        return False
+    mode = unmatched_candidate_pubmedbert_mode(args)
+    if mode == "off":
+        return False
+    python_path = getattr(args, "pubmedbert_python", "") or ""
+    model_path = getattr(args, "pubmedbert_model", "") or ""
+    available = pubmedbert_available(python_path, model_path)
+    if mode == "pubmedbert":
+        return available
+    return mode == "auto" and available
+
+
+def unmatched_candidate_description(args):
+    reranker = unmatched_candidate_pubmedbert_mode(args)
+    parent_threshold = float(getattr(args, "unmatched_mdr_parent_min_score", UNMATCHED_MDR_PARENT_MIN_SCORE) or 0.0)
+    reranker_text = (
+        " Local lexical/UMLS candidates, lower-threshold MedDRA-parent candidates, and any semantic reranking "
+        "signals from PubMedBERT/SapBERT-compatible checkpoints are merged into the same review queue."
+        if reranker != "off"
+        else " Local lexical/UMLS candidates and lower-threshold MedDRA-parent candidates are merged into the same review queue."
+    )
+    return (
+        f"<p><code>{escape(UNMATCHED_TOP_CANDIDATE_HEADER)}</code> lists the current shortlisted "
+        "SNOMED candidates for each unmatched MedDRA concept."
+        f" MedDRA-parent candidates are admitted at scores of at least <code>{parent_threshold:.2f}</code>."
+        f"{reranker_text}</p>"
+    )
+
+
 def unmatched_recovery_has_blocked_context(term, candidate_name):
     candidate_lower = " ".join((candidate_name or "").lower().split())
+    if any(candidate_lower.startswith(prefix) for prefix in UNMATCHED_RECOVERY_BLOCKED_PREFIXES):
+        return True
     if any(phrase in candidate_lower for phrase in UNMATCHED_RECOVERY_BLOCKED_PHRASES):
         return True
     term_tokens = set(tokenize(term))
@@ -3112,7 +4135,7 @@ def analyze_unmatched_recovery_candidates(unmatched_rows, ingredient_column, arg
         analysis["available"] = True
         return analysis
 
-    candidate_index = load_cached_snomed_candidate_index(args.candidate_cache)
+    candidate_index = load_report_snomed_candidate_index(args)
     if not candidate_index:
         return analysis
     concepts, idf, by_token = candidate_index
@@ -3293,8 +4316,8 @@ def render_generic_unmatched_section_html(
             "<section id=\"unmatched-examples\">",
             f"<h2>Unmatched Code Examples ({min(UNMATCHED_EXAMPLE_COUNT, len(example_rows))} examples)</h2>",
             (
-                "<p>Representative MedDRA effect codes with no direct source hit, no preferred "
-                "SNOMED mapping, and no retained MedDRA-parent fallback suggestion.</p>"
+                "<p>Representative MedDRA effect codes with no retained preferred "
+                "SNOMED mapping, including rows that may still have unresolved direct or fallback evidence.</p>"
             ),
             (
                 "<p><em>Likely reason</em> is a heuristic explanation inferred from the MedDRA wording, not a "
@@ -3319,213 +4342,1320 @@ def render_unmatched_section_html(
     manual_section_path,
     args,
 ):
-    sections = [render_unmatched_reason_summary_html(total_unmatched_rows, unmatched_rows)]
-    recovery_html = render_unmatched_recovery_section_html(
-        total_unmatched_rows=total_unmatched_rows,
-        unique_unmatched_rows=unique_unmatched_rows,
-        unmatched_rows=unmatched_rows,
-        ingredient_column=ingredient_column,
-        args=args,
-    )
-    if recovery_html:
-        sections.append(recovery_html)
-    return "\n".join(section for section in sections if section)
+    return render_unmatched_reason_summary_html(total_unmatched_rows, unmatched_rows)
+
+
+def short_likely_reason_no_match(row):
+    category, _reason = classify_no_match_reason(row)
+    return UNMATCHED_REASON_SHORT_LABELS.get(category, category)
 
 
 def unmatched_rows_display_key(row, ingredient_column):
     return (
+        -(parse_int(row.get("faers_case_count")) or 0),
         format_value(row.get(ingredient_column)).lower() if ingredient_column else "",
         format_value(row.get("effect_name")).lower(),
         format_value(row.get("effect_meddra_id")),
-        -(parse_int(row.get("faers_case_count")) or 0),
         row_sample_key(row, "all_unmatched", ingredient_column),
     )
 
 
-def render_all_unmatched_pairs_section_html(unmatched_rows, ingredient_column, evidence_column):
-    headers = []
+def unmatched_choice_output_path(report_out_path):
+    return report_out_path.with_name(f"{report_out_path.stem}_unmatched_choices.tsv")
+
+
+def unmatched_candidate_export_output_path(path):
+    output_path = Path(path).expanduser()
+    name = output_path.name
+    if name == "faers_glp1_report_unmatched_choices.tsv":
+        return output_path.with_name("faers_glp1_meddra_unmatched_with_suggestions.csv")
+    if name.endswith("_unmatched_choices.tsv"):
+        return output_path.with_name(name[: -len("_unmatched_choices.tsv")] + "_unmatched_top5.csv")
+    return output_path.with_suffix(".csv")
+
+
+def unmatched_candidate_numeric_score(candidate, field_name):
+    value = candidate.get(field_name)
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def unmatched_candidate_lexical_score(candidate):
+    return unmatched_candidate_numeric_score(candidate, "lexical_score") or 0.0
+
+
+def unmatched_candidate_semantic_score(candidate):
+    return unmatched_candidate_numeric_score(candidate, "semantic_score")
+
+
+def unmatched_candidate_combined_score(candidate):
+    combined = unmatched_candidate_numeric_score(candidate, "combined_score")
+    if combined is not None:
+        return combined
+    return unmatched_candidate_semantic_score(candidate)
+
+
+def unmatched_candidate_display_score(candidate):
+    combined = unmatched_candidate_combined_score(candidate)
+    if combined is not None:
+        return combined
+    return unmatched_candidate_lexical_score(candidate)
+
+
+def unmatched_candidate_manual_selection_support(candidate):
+    return unmatched_candidate_numeric_score(candidate, "manual_selection_support") or 0.0
+
+
+def unmatched_candidate_has_exact_local_match(candidate):
+    sources = candidate.get("sources") or []
+    return "local_umls_exact" in sources and unmatched_candidate_lexical_score(candidate) >= 0.99
+
+
+def unmatched_candidate_sort_key(candidate):
+    combined_score = unmatched_candidate_combined_score(candidate)
+    semantic_score = unmatched_candidate_semantic_score(candidate)
+    manual_support = unmatched_candidate_manual_selection_support(candidate)
+    sources = candidate.get("sources") or []
+    return (
+        0 if "manual_selection_exact" in sources else 1,
+        0 if unmatched_candidate_has_exact_local_match(candidate) else 1,
+        0 if combined_score is not None else 1,
+        -(combined_score if combined_score is not None else -1.0),
+        -(semantic_score if semantic_score is not None else -1.0),
+        -manual_support,
+        candidate.get("priority", 99),
+        0 if "local_umls" in sources else 1,
+        -unmatched_candidate_lexical_score(candidate),
+        candidate.get("name", "").lower(),
+        candidate.get("code", ""),
+    )
+
+
+def semantic_match_source_keys(semantic_match):
+    model_names = semantic_match.get("semantic_model_names") or []
+    source_keys = []
+    normalized_names = [str(name).lower() for name in model_names]
+    if any("sapbert" in name for name in normalized_names):
+        source_keys.append("sapbert")
+    if any("pubmedbert" in name or "biomednlp" in name for name in normalized_names):
+        source_keys.append("pubmedbert")
+    if not source_keys:
+        source_keys.append("pubmedbert")
+    return source_keys
+
+
+def aggregate_unmatched_rows_by_meddra(unmatched_rows, ingredient_column, evidence_column):
+    grouped_rows = defaultdict(list)
+    for row in unmatched_rows:
+        grouped_rows[meddra_concept_key(row)].append(row)
+
+    aggregated_rows = []
+    for concept_key, rows in grouped_rows.items():
+        representative_row = max(
+            rows,
+            key=lambda row: (
+                parse_int(row.get("faers_case_count")) or 0,
+                parse_float(row.get("max_incidence_per_1000")) or 0.0,
+                parse_float(row.get("max_multiple_of_avg")) or 0.0,
+                row_sample_key(row, "unmatched_concept", ingredient_column),
+            ),
+        )
+        aggregated = dict(representative_row)
+        aggregated["unmatched_pair_count"] = str(len(rows))
+
+        if ingredient_column:
+            ingredient_rows = {}
+            for row in rows:
+                ingredient_value = format_value(row.get(ingredient_column), "")
+                if not ingredient_value:
+                    continue
+                current = ingredient_rows.get(ingredient_value)
+                rank = (
+                    parse_int(row.get("faers_case_count")) or 0,
+                    parse_float(row.get("max_incidence_per_1000")) or 0.0,
+                    parse_float(row.get("max_multiple_of_avg")) or 0.0,
+                )
+                if current is None or rank > current:
+                    ingredient_rows[ingredient_value] = rank
+            ordered_ingredients = [
+                ingredient
+                for ingredient, _rank in sorted(
+                    ingredient_rows.items(),
+                    key=lambda item: (-item[1][0], -item[1][1], -item[1][2], item[0].lower()),
+                )
+            ]
+            aggregated[ingredient_column] = ", ".join(ordered_ingredients)
+
+        if evidence_column:
+            evidence_values = []
+            seen_values = set()
+            for row in rows:
+                evidence_value = format_value(row.get(evidence_column), "")
+                if not evidence_value or evidence_value in seen_values:
+                    continue
+                seen_values.add(evidence_value)
+                evidence_values.append(evidence_value)
+            aggregated[evidence_column] = " | ".join(evidence_values)
+
+        aggregated_rows.append(aggregated)
+
+    return sorted(
+        aggregated_rows,
+        key=lambda row: (
+            -(parse_int(row.get("unmatched_pair_count")) or 0),
+            -(parse_int(row.get("faers_case_count")) or 0),
+            -(parse_float(row.get("max_incidence_per_1000")) or 0.0),
+            format_value(row.get("effect_name")).lower(),
+            format_value(row.get("effect_meddra_id")),
+        ),
+    )
+
+
+def filter_display_unmatched_candidates(
+    candidates,
+    min_candidates=UNMATCHED_MIN_CANDIDATE_COUNT,
+    max_candidates=UNMATCHED_TOP_CANDIDATE_COUNT,
+    lexical_threshold=UNMATCHED_DISPLAY_LEXICAL_THRESHOLD,
+):
+    if not candidates:
+        return []
+
+    retained = []
+    retained_keys = set()
+    for candidate in candidates:
+        score = unmatched_candidate_display_score(candidate)
+        if score < lexical_threshold:
+            continue
+        candidate_key = (
+            format_value(candidate.get("code"), ""),
+            format_value(candidate.get("name"), ""),
+        )
+        retained_keys.add(candidate_key)
+        retained.append(candidate)
+        if len(retained) >= max_candidates:
+            return retained
+
+    target_count = min(max_candidates, max(min_candidates, len(retained)))
+    if len(retained) >= target_count:
+        return retained[:target_count]
+
+    for candidate in candidates:
+        candidate_key = (
+            format_value(candidate.get("code"), ""),
+            format_value(candidate.get("name"), ""),
+        )
+        if candidate_key in retained_keys:
+            continue
+        retained.append(candidate)
+        if len(retained) >= target_count:
+            break
+    return retained[:max_candidates]
+
+
+def collect_unmatched_candidate_details(unmatched_rows, args, max_candidates=UNMATCHED_TOP_CANDIDATE_COUNT):
+    total_unmatched = len(unmatched_rows)
+    progress_log(f"Unmatched candidate build: starting for {total_unmatched} concepts")
+    candidate_index = load_report_snomed_candidate_index(args)
+    lexical_index = candidate_index if candidate_index else None
+    if lexical_index:
+        concepts, idf, by_token = lexical_index
+        progress_log(f"Unmatched candidate build: loaded lexical candidate index with {len(concepts)} SNOMED concepts")
+    else:
+        concepts = idf = by_token = None
+        progress_log("Unmatched candidate build: lexical candidate index unavailable")
+    concepts_by_code = build_concepts_by_code(concepts) if concepts else {}
+    learning_index = unmatched_selection_learning_index_for_path(
+        getattr(args, "unmatched_choice_out", "")
+    ) if args else {"exact_by_key": {}, "token_votes": {}, "pair_votes": {}}
+    candidate_details_by_key = {}
+    candidate_pool_by_key = {}
+    pubmedbert_specs = []
+    pubmedbert_enabled = unmatched_candidate_pubmedbert_enabled(args)
+    pubmedbert_candidate_limit = max(
+        max_candidates,
+        int(getattr(args, "unmatched_pubmedbert_candidate_limit", max_candidates) or max_candidates),
+    )
+    unmatched_mdr_parent_min_score = float(
+        getattr(args, "unmatched_mdr_parent_min_score", UNMATCHED_MDR_PARENT_MIN_SCORE)
+        or UNMATCHED_MDR_PARENT_MIN_SCORE
+    )
+    mdr_parent_index = {}
+    if concepts and args:
+        mrconso = Path(getattr(args, "mrconso", "")).expanduser() if getattr(args, "mrconso", "") else None
+        mrrel = Path(getattr(args, "mrrel", "")).expanduser() if getattr(args, "mrrel", "") else None
+        target_codes = {
+            format_value(row.get("effect_meddra_id"), "")
+            for row in unmatched_rows
+            if format_value(row.get("effect_meddra_id"), "")
+        }
+        dependency_paths = []
+        candidate_cache_path = getattr(args, "candidate_cache", "") or ""
+        if candidate_cache_path:
+            dependency_paths.append(candidate_cache_path)
+        if (
+            mrconso is not None
+            and mrrel is not None
+            and mrconso.exists()
+            and mrrel.exists()
+            and target_codes
+        ):
+            try:
+                mdr_parent_index = load_meddra_parent_index_cached(
+                    str(mrconso),
+                    str(mrrel),
+                    target_codes,
+                    concepts_by_code,
+                    getattr(args, "mdr_parent_cache_dir", ""),
+                    dependency_paths,
+                )
+            except (FileNotFoundError, OSError, SystemExit):
+                mdr_parent_index = {}
+    if mdr_parent_index:
+        progress_log(
+            f"Unmatched candidate build: loaded MedDRA parent fallback index for {len(mdr_parent_index)} MedDRA codes"
+        )
+    unmatched_items = sorted(
+        {
+            unmatched_candidate_lookup_key(row): row
+            for row in unmatched_rows
+            if unmatched_candidate_lookup_key(row)[1]
+        }.items()
+    )
+    progress_total = len(unmatched_items)
+    progress_every = max(0, int(getattr(args, "progress_every", DEFAULT_PROGRESS_EVERY) or 0))
+    for index, (key, row) in enumerate(unmatched_items, start=1):
+        effect_meddra_id, effect_name = key
+        row_key = unmatched_choice_row_key(
+            format_value(row.get("effect_meddra_id"), ""),
+            effect_name,
+        )
+        strategy = unmatched_candidate_strategy(row)
+        short_reason = short_likely_reason_no_match(row)
+        effect_tokens = unmatched_selection_learning_tokens(effect_name)
+        combined = []
+        relaxed_fallback_candidates = []
+        seen = {}
+        query_specs = unmatched_candidate_query_specs_for_row(row, strategy, args)
+
+        def add_candidate(code, name, source, priority, lexical_score=0.0):
+            normalized_code = (code or "").strip()
+            normalized_name = (name or "").strip()
+            if not normalized_name:
+                return
+            if unmatched_candidate_is_overly_general(effect_name, normalized_name):
+                return
+            if unmatched_recovery_has_blocked_context(effect_name, normalized_name):
+                return
+            key = normalized_code or normalized_name.lower()
+            existing = seen.get(key)
+            if existing is None:
+                existing = {
+                    "code": normalized_code,
+                    "name": normalized_name,
+                    "sources": [],
+                    "priority": priority,
+                    "lexical_score": float(lexical_score or 0.0),
+                }
+                seen[key] = existing
+                combined.append(existing)
+            if source not in existing["sources"]:
+                existing["sources"].append(source)
+            if not existing["code"] and normalized_code:
+                existing["code"] = normalized_code
+            existing["priority"] = min(existing.get("priority", priority), priority)
+            existing["lexical_score"] = max(existing.get("lexical_score", 0.0), float(lexical_score or 0.0))
+
+        def apply_saved_selection_learning():
+            exact_choice = (learning_index.get("exact_by_key") or {}).get(row_key)
+            if exact_choice:
+                add_candidate(
+                    exact_choice.get("code"),
+                    exact_choice.get("name"),
+                    "manual_selection_exact",
+                    -1,
+                    lexical_score=1.0,
+                )
+            if not combined:
+                return
+            token_votes = learning_index.get("token_votes") or {}
+            pair_votes = learning_index.get("pair_votes") or {}
+            for candidate in combined:
+                support = 0.0
+                sources = candidate.get("sources") or []
+                candidate_code = format_value(candidate.get("code"), "")
+                if exact_choice and candidate_code and candidate_code == exact_choice.get("code"):
+                    support += UNMATCHED_SELECTION_EXACT_WEIGHT
+                    if "manual_selection_exact" not in sources:
+                        sources.append("manual_selection_exact")
+                if short_reason and candidate_code and effect_tokens:
+                    for token in effect_tokens:
+                        support += UNMATCHED_SELECTION_TOKEN_WEIGHT * float(
+                            token_votes.get((short_reason, token), {}).get(candidate_code, 0)
+                        )
+                    for index, left in enumerate(effect_tokens):
+                        for right in effect_tokens[index + 1 :]:
+                            support += UNMATCHED_SELECTION_PAIR_WEIGHT * float(
+                                pair_votes.get((short_reason, left, right), {}).get(candidate_code, 0)
+                            )
+                    if support > 0.0 and "manual_selection_learning" not in sources:
+                        sources.append("manual_selection_learning")
+                if support > 0.0:
+                    candidate["manual_selection_support"] = (
+                        float(candidate.get("manual_selection_support") or 0.0) + support
+                    )
+
+        for query_spec in query_specs:
+            query_term = query_spec["term"]
+            source_kind = query_spec["source"]
+            priority_bonus = query_spec["priority_bonus"]
+            query_label = source_kind if source_kind == "effect_name" else f"query_{source_kind}"
+            try:
+                exact_local_candidates = local_umls_top_snomed_candidates(
+                    query_term,
+                    search_url=getattr(args, "local_umls_search_url", DEFAULT_LOCAL_UMLS_SEARCH_URL),
+                    limit=max(getattr(args, "local_umls_search_limit", DEFAULT_LOCAL_UMLS_REPORT_SEARCH_LIMIT), max_candidates * 3),
+                    timeout_seconds=getattr(args, "local_umls_search_timeout", DEFAULT_LOCAL_UMLS_REPORT_TIMEOUT),
+                    max_candidates=max_candidates,
+                    require_name_match=True,
+                )
+            except RuntimeError:
+                exact_local_candidates = []
+            for candidate in exact_local_candidates:
+                add_candidate(
+                    candidate.get("code"),
+                    candidate.get("name"),
+                    "local_umls_exact",
+                    0 + priority_bonus,
+                    lexical_score=1.0,
+                )
+                if source_kind != "effect_name":
+                    add_candidate(
+                        candidate.get("code"),
+                        candidate.get("name"),
+                        query_label,
+                        0 + priority_bonus,
+                        lexical_score=1.0,
+                    )
+
+            try:
+                local_candidates = local_umls_top_snomed_candidates(
+                    query_term,
+                    search_url=getattr(args, "local_umls_search_url", DEFAULT_LOCAL_UMLS_SEARCH_URL),
+                    limit=max(getattr(args, "local_umls_search_limit", DEFAULT_LOCAL_UMLS_REPORT_SEARCH_LIMIT), max_candidates * 5),
+                    timeout_seconds=getattr(args, "local_umls_search_timeout", DEFAULT_LOCAL_UMLS_REPORT_TIMEOUT),
+                    max_candidates=max_candidates * 3,
+                    require_name_match=False,
+                )
+            except RuntimeError:
+                local_candidates = []
+            for candidate in local_candidates:
+                candidate_name = candidate.get("name") or ""
+                source = "local_umls_exact" if candidate_name_matches_term(query_term, candidate_name) else "local_umls"
+                has_meaningful_overlap = unmatched_candidate_has_meaningful_overlap(query_term, candidate_name)
+                product_event_allowed = product_event_candidate_allowed(query_term, candidate_name)
+                if strategy == "product_event":
+                    allow_candidate = source == "local_umls_exact" or product_event_allowed
+                else:
+                    allow_candidate = source == "local_umls_exact" or has_meaningful_overlap
+                if not allow_candidate:
+                    relaxed_fallback_candidates.append(
+                        {
+                            "code": candidate.get("code"),
+                            "name": candidate_name,
+                            "source": source,
+                            "priority": 1 + priority_bonus,
+                            "lexical_score": 1.0 if source == "local_umls_exact" else 0.78,
+                        }
+                    )
+                    continue
+                priority = 0 if source == "local_umls_exact" else 1
+                add_candidate(
+                    candidate.get("code"),
+                    candidate_name,
+                    source,
+                    priority + priority_bonus,
+                    lexical_score=1.0 if source == "local_umls_exact" else 0.78,
+                )
+                if source_kind != "effect_name":
+                    add_candidate(
+                        candidate.get("code"),
+                        candidate_name,
+                        query_label,
+                        priority + priority_bonus,
+                        lexical_score=1.0 if source == "local_umls_exact" else 0.78,
+                    )
+
+            if lexical_index:
+                lexical_candidates = collect_term_candidates(
+                    query_term,
+                    concepts,
+                    idf,
+                    by_token,
+                    mode="best_effort",
+                    limit=300,
+                )
+                for candidate in lexical_candidates:
+                    candidate_name = candidate.get("name") or ""
+                    has_meaningful_overlap = unmatched_candidate_has_meaningful_overlap(query_term, candidate_name)
+                    product_event_allowed = product_event_candidate_allowed(query_term, candidate_name)
+                    if strategy == "product_event":
+                        allow_candidate = product_event_allowed
+                    else:
+                        allow_candidate = has_meaningful_overlap
+                    if not allow_candidate:
+                        relaxed_fallback_candidates.append(
+                            {
+                                "code": candidate.get("code"),
+                                "name": candidate_name,
+                                "source": "lexical",
+                                "priority": 2 + priority_bonus,
+                                "lexical_score": float(candidate.get("lexical_score") or candidate.get("score") or 0.0),
+                            }
+                        )
+                        continue
+                    add_candidate(
+                        candidate.get("code"),
+                        candidate_name,
+                        "lexical",
+                        2 + priority_bonus,
+                        lexical_score=float(candidate.get("lexical_score") or candidate.get("score") or 0.0),
+                    )
+                    if source_kind != "effect_name":
+                        add_candidate(
+                            candidate.get("code"),
+                            candidate_name,
+                            query_label,
+                            2 + priority_bonus,
+                            lexical_score=float(candidate.get("lexical_score") or candidate.get("score") or 0.0),
+                        )
+
+        if mdr_parent_index and effect_meddra_id:
+            mdr_parent_candidate = suggest_from_meddra_parents(
+                effect_name,
+                [effect_meddra_id],
+                mdr_parent_index,
+                concepts_by_code,
+                idf,
+                row_cui_codes=parse_code_list(row.get("cui_codes", "")),
+                row_string_codes=parse_code_list(row.get("string_codes", "")),
+            )
+            mdr_parent_score = float((mdr_parent_candidate or {}).get("score") or 0.0)
+            if (
+                mdr_parent_candidate
+                and mdr_parent_candidate.get("source") == "mdr_parent"
+                and mdr_parent_score >= unmatched_mdr_parent_min_score
+            ):
+                add_candidate(
+                    mdr_parent_candidate.get("code"),
+                    mdr_parent_candidate.get("name"),
+                    "mdr_parent",
+                    2,
+                    lexical_score=mdr_parent_score,
+                )
+
+        if (
+            strategy != "product_event"
+            and len(combined) < UNMATCHED_MIN_CANDIDATE_COUNT
+            and relaxed_fallback_candidates
+        ):
+            relaxed_fallback_candidates.sort(
+                key=lambda candidate: (
+                    candidate.get("priority", 99),
+                    -float(candidate.get("lexical_score", 0.0) or 0.0),
+                    format_value(candidate.get("name"), "").lower(),
+                    format_value(candidate.get("code"), ""),
+                )
+            )
+            for candidate in relaxed_fallback_candidates:
+                add_candidate(
+                    candidate.get("code"),
+                    candidate.get("name"),
+                    candidate.get("source"),
+                    candidate.get("priority", 99),
+                    lexical_score=float(candidate.get("lexical_score") or 0.0),
+                )
+                if len(combined) >= UNMATCHED_MIN_CANDIDATE_COUNT:
+                    break
+
+        apply_saved_selection_learning()
+        combined.sort(key=unmatched_candidate_sort_key)
+        if pubmedbert_enabled and combined:
+            pubmedbert_specs.append(
+                {
+                    "row_index": len(pubmedbert_specs),
+                    "term": effect_name,
+                    "candidates": [
+                        {
+                            "code": candidate.get("code") or "",
+                            "name": candidate.get("name") or "",
+                            "lexical_score": float(candidate.get("lexical_score") or 0.0),
+                        }
+                        for candidate in combined[:pubmedbert_candidate_limit]
+                    ],
+                    "_lookup_key": key,
+                }
+            )
+        candidate_pool = combined[:pubmedbert_candidate_limit] if pubmedbert_enabled else combined[:max_candidates]
+        candidate_pool_by_key[key] = candidate_pool
+        candidate_details_by_key[key] = filter_display_unmatched_candidates(
+            candidate_pool[:max_candidates]
+        )
+        if progress_every and (index == 1 or index == progress_total or index % progress_every == 0):
+            progress_log(
+                "Unmatched candidate build: processed "
+                f"{index}/{progress_total} concepts; latest={effect_meddra_id or '(blank)'} {effect_name}"
+            )
+
+    if pubmedbert_specs:
+        progress_log(
+            f"Unmatched candidate build: reranking {len(pubmedbert_specs)} concepts with PubMedBERT"
+        )
+        semantic_matches = rerank_candidate_specs_with_pubmedbert(
+            [
+                {
+                    "row_index": spec["row_index"],
+                    "term": spec["term"],
+                    "candidates": spec["candidates"],
+                }
+                for spec in pubmedbert_specs
+            ],
+            getattr(args, "pubmedbert_python", ""),
+            getattr(args, "pubmedbert_model", ""),
+            top_k=pubmedbert_candidate_limit,
+        )
+        for spec in pubmedbert_specs:
+            semantic_winners = semantic_matches.get(spec["row_index"])
+            if not semantic_winners:
+                continue
+            key = spec["_lookup_key"]
+            candidates = list(candidate_pool_by_key.get(key, []))
+            if not candidates:
+                continue
+            if isinstance(semantic_winners, dict):
+                semantic_winners = [semantic_winners]
+            match_by_key = {}
+            for semantic_match in semantic_winners:
+                winning_code = format_value(semantic_match.get("code"), "")
+                winning_name = format_value(semantic_match.get("name"), "")
+                candidate_key = (
+                    winning_code,
+                    winning_name,
+                )
+                match_by_key[candidate_key] = semantic_match
+            for candidate in candidates:
+                candidate_key = (
+                    format_value(candidate.get("code"), ""),
+                    format_value(candidate.get("name"), ""),
+                )
+                semantic_match = match_by_key.get(candidate_key)
+                if semantic_match is None and not candidate_key[0]:
+                    semantic_match = match_by_key.get(("", candidate_key[1]))
+                if semantic_match is None:
+                    continue
+                candidate["semantic_score"] = float(semantic_match.get("semantic_score") or 0.0)
+                candidate["combined_score"] = float(semantic_match.get("combined_score") or 0.0)
+            candidates.sort(key=unmatched_candidate_sort_key)
+            semantic_source_keys = []
+            if semantic_winners:
+                semantic_source_keys = semantic_match_source_keys(semantic_winners[0])
+            for candidate in candidates[:UNMATCHED_PUBMEDBERT_PROMOTE_COUNT]:
+                candidate["sources"] = list(candidate.get("sources") or [])
+                for source_key in reversed(semantic_source_keys):
+                    if source_key not in candidate["sources"]:
+                        candidate["sources"].insert(0, source_key)
+            candidate_pool_by_key[key] = candidates
+            candidate_details_by_key[key] = filter_display_unmatched_candidates(
+                candidates[:max_candidates]
+            )
+        progress_log("Unmatched candidate build: PubMedBERT reranking complete")
+
+    progress_log(f"Unmatched candidate build: finished for {progress_total} concepts")
+    return candidate_details_by_key
+
+
+def render_unmatched_candidate_names(candidate_details):
+    if not candidate_details:
+        return "(no candidates)"
+    return "\n".join(
+        f"{index}. {candidate['name']}"
+        for index, candidate in enumerate(candidate_details, start=1)
+    )
+
+
+def unmatched_choice_identity(row, ingredient_column):
+    primary_header = all_unmatched_ingredient_header(ingredient_column)
+    primary_value = format_value(row.get(ingredient_column)) if ingredient_column else ""
+    effect_meddra_id = format_value(row.get("effect_meddra_id"))
+    effect_name = format_value(row.get("effect_name"))
+    return (
+        primary_header,
+        primary_value,
+        effect_meddra_id,
+        effect_name,
+        unmatched_choice_row_key(effect_meddra_id, effect_name),
+    )
+
+
+def unmatched_selection_learning_tokens(value):
+    return sorted(
+        {
+            token
+            for token in tokenize(value)
+            if token
+            and len(token) >= UNMATCHED_SELECTION_LEARNING_MIN_TOKEN_LENGTH
+            and token not in UNMATCHED_CANDIDATE_GENERIC_OVERLAP_TOKENS
+        }
+    )
+
+
+@lru_cache(maxsize=8)
+def load_unmatched_selection_learning_index(path):
+    choice_path = Path(path).expanduser()
+    if not choice_path.exists():
+        return {
+            "exact_by_key": {},
+            "token_votes": {},
+            "pair_votes": {},
+        }
+    try:
+        with choice_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+    except OSError:
+        return {
+            "exact_by_key": {},
+            "token_votes": {},
+            "pair_votes": {},
+        }
+
+    exact_by_key = {}
+    token_votes = defaultdict(Counter)
+    pair_votes = defaultdict(Counter)
+    for row in rows:
+        selected_code = format_value(row.get("selected_candidate_code"), "")
+        selected_name = format_value(row.get("selected_candidate_name"), "")
+        selected_rank = format_value(row.get("selected_candidate_rank"), "")
+        if not selected_code or not selected_name or not selected_rank:
+            continue
+        row_key = unmatched_choice_row_key(
+            row.get("effect_meddra_id"),
+            row.get("effect_name"),
+        )
+        reason = format_value(row.get("likely_reason_no_match"), "")
+        effect_tokens = unmatched_selection_learning_tokens(row.get("effect_name"))
+        exact_by_key[row_key] = {
+            "code": selected_code,
+            "name": selected_name,
+            "reason": reason,
+        }
+        if not reason or not effect_tokens:
+            continue
+        for token in effect_tokens:
+            token_votes[(reason, token)][selected_code] += 1
+        for index, left in enumerate(effect_tokens):
+            for right in effect_tokens[index + 1 :]:
+                pair_votes[(reason, left, right)][selected_code] += 1
+
+    return {
+        "exact_by_key": dict(exact_by_key),
+        "token_votes": dict(token_votes),
+        "pair_votes": dict(pair_votes),
+    }
+
+
+def unmatched_selection_learning_index_for_path(path):
+    if not path:
+        return {
+            "exact_by_key": {},
+            "token_votes": {},
+            "pair_votes": {},
+        }
+    return load_unmatched_selection_learning_index(str(Path(path).expanduser()))
+
+
+def load_existing_unmatched_choices(path):
+    choice_path = Path(path).expanduser()
+    if not choice_path.exists():
+        return {}
+    try:
+        with choice_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle, delimiter="\t")
+            rows = list(reader)
+    except OSError:
+        return {}
+
+    existing = {}
+    for row in rows:
+        key = unmatched_choice_row_key(
+            row.get("effect_meddra_id"),
+            row.get("effect_name"),
+        )
+        existing[key] = {
+            "selected_candidate_rank": format_value(row.get("selected_candidate_rank"), ""),
+            "selected_candidate_code": format_value(row.get("selected_candidate_code"), ""),
+            "selected_candidate_name": format_value(row.get("selected_candidate_name"), ""),
+            UNMATCHED_CHOICE_NOTES_COLUMN: format_value(row.get(UNMATCHED_CHOICE_NOTES_COLUMN), ""),
+        }
+    return existing
+
+
+def load_existing_unmatched_candidate_details(path):
+    choice_path = Path(path).expanduser()
+    if not choice_path.exists():
+        return {}
+    try:
+        with choice_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle, delimiter="\t")
+            rows = list(reader)
+    except OSError:
+        return {}
+
+    existing = {}
+    for row in rows:
+        key = (
+            format_value(row.get("effect_meddra_id"), ""),
+            format_value(row.get("effect_name"), ""),
+        )
+        candidates = []
+        for index in range(1, UNMATCHED_TOP_CANDIDATE_COUNT + 1):
+            code = format_value(row.get(f"candidate_{index}_code"), "")
+            name = format_value(row.get(f"candidate_{index}_name"), "")
+            if not code and not name:
+                continue
+            candidates.append({"code": code, "name": name})
+        existing[key] = candidates
+    return existing
+
+
+def render_unmatched_choice_widget(row, ingredient_column, candidate_details, choice_file_name):
+    del row, ingredient_column, choice_file_name
+    if not candidate_details:
+        return '<td class="unmatched-candidates-cell"><div class="empty">No candidates</div></td>'
+    candidate_lines = []
+    for candidate in candidate_details:
+        code = escape(candidate.get("code") or "")
+        name = escape(candidate.get("name") or "")
+        candidate_lines.append(
+            f'<div class="candidate-name"><a href="https://uts.nlm.nih.gov/uts/umls/vocabulary/SNOMEDCT_US/{code}">{name}</a> (<code>{code}</code>)</div>'
+        )
+    return f'<td class="unmatched-candidates-cell">{"".join(candidate_lines)}</td>'
+
+
+def unmatched_choice_script():
+    return """
+<script>
+(function () {
+  const widgets = Array.from(document.querySelectorAll('[data-unmatched-choice-widget]'));
+  const toolbars = Array.from(document.querySelectorAll('[data-unmatched-choice-toolbar]'));
+  if (!widgets.length) return;
+  const apiBase = 'http://127.0.0.1:8765/api/unmatched_choices';
+
+  function widgetKey(widget) {
+    return JSON.stringify([
+      widget.dataset.choiceFile || '',
+      widget.dataset.rowKey || ''
+    ]);
+  }
+
+  function toolbarStatus(toolbar, text) {
+    const status = toolbar.querySelector('.unmatched-choice-toolbar-status');
+    if (status) status.textContent = text || '';
+  }
+
+  function localStorageKey(widget) {
+    return 'unmatched-choice:' + widgetKey(widget);
+  }
+
+  function payloadRowKey(payload) {
+    if (payload && payload.row_key) return String(payload.row_key);
+    return JSON.stringify([
+      payload && payload.effect_meddra_id ? payload.effect_meddra_id : '',
+      payload && payload.effect_name ? payload.effect_name : ''
+    ]);
+  }
+
+  function selectionPayload(widget) {
+    const checked = widget.querySelector('.unmatched-choice-checkbox:checked');
+    return {
+      file: widget.dataset.choiceFile || '',
+      row_key: widget.dataset.rowKey || '',
+      primary_header: widget.dataset.primaryHeader || '',
+      primary_value: widget.dataset.primaryValue || '',
+      effect_meddra_id: widget.dataset.effectMeddraId || '',
+      effect_name: widget.dataset.effectName || '',
+      selected_candidate_rank: checked ? (checked.dataset.rank || '') : '',
+      selected_candidate_code: checked ? (checked.dataset.code || '') : '',
+      selected_candidate_name: checked ? (checked.dataset.name || '') : ''
+    };
+  }
+
+  function setStatus(widget, text) {
+    const status = widget.querySelector('.unmatched-choice-status');
+    if (status) status.textContent = text || '';
+  }
+
+  function applyPayload(widget, payload) {
+    if (!payload) return;
+    const checkboxes = Array.from(widget.querySelectorAll('.unmatched-choice-checkbox'));
+    if (!checkboxes.length) return;
+    let matched = false;
+    checkboxes.forEach((checkbox) => {
+      checkbox.checked = false;
+      const rankMatch = payload.selected_candidate_rank && checkbox.dataset.rank === String(payload.selected_candidate_rank);
+      const codeMatch = payload.selected_candidate_code && checkbox.dataset.code === payload.selected_candidate_code;
+      const nameMatch = payload.selected_candidate_name && checkbox.dataset.name === payload.selected_candidate_name;
+      if ((rankMatch || codeMatch || nameMatch) && !matched) {
+        checkbox.checked = true;
+        matched = true;
+      }
+    });
+  }
+
+  function saveLocal(widget, payload) {
+    try {
+      window.localStorage.setItem(localStorageKey(widget), JSON.stringify(payload));
+    } catch (_err) {
+      // ignore storage failures
+    }
+  }
+
+  function loadLocal(widget) {
+    try {
+      const raw = window.localStorage.getItem(localStorageKey(widget));
+      return raw ? JSON.parse(raw) : null;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  async function saveRemote(widget, payload) {
+    const response = await fetch(apiBase, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      mode: 'cors',
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) {
+      throw new Error('save failed');
+    }
+  }
+
+  async function loadRemoteRows(file) {
+    const response = await fetch(apiBase + '?file=' + encodeURIComponent(file), { mode: 'cors' });
+    if (!response.ok) {
+      throw new Error('load failed');
+    }
+    const payload = await response.json();
+    return Array.isArray(payload.rows) ? payload.rows : [];
+  }
+
+  async function exportRowsForFile(file) {
+    try {
+      return await loadRemoteRows(file);
+    } catch (_err) {
+      return widgets
+        .filter((widget) => widget.dataset.choiceFile === file)
+        .map((widget) => selectionPayload(widget));
+    }
+  }
+
+  function downloadJson(filename, payload) {
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+
+  function queueSave(widget, immediate) {
+    const payload = selectionPayload(widget);
+    saveLocal(widget, payload);
+    setStatus(widget, 'Saving…');
+    if (widget._saveTimer) {
+      clearTimeout(widget._saveTimer);
+    }
+    const run = async () => {
+      try {
+        await saveRemote(widget, payload);
+        setStatus(widget, 'Saved');
+      } catch (_err) {
+        setStatus(widget, 'Saved locally; file server unavailable');
+      }
+    };
+    if (immediate) {
+      run();
+    } else {
+      widget._saveTimer = setTimeout(run, 350);
+    }
+  }
+
+  function bindWidget(widget) {
+    const checkboxes = Array.from(widget.querySelectorAll('.unmatched-choice-checkbox'));
+    checkboxes.forEach((checkbox) => {
+      checkbox.addEventListener('change', function () {
+        if (checkbox.checked) {
+          checkboxes.forEach((other) => {
+            if (other !== checkbox) other.checked = false;
+          });
+        }
+        queueSave(widget, true);
+      });
+    });
+    const local = loadLocal(widget);
+    if (local) {
+      applyPayload(widget, local);
+      setStatus(widget, 'Loaded local selection');
+    }
+  }
+
+  widgets.forEach(bindWidget);
+
+  const files = Array.from(new Set(widgets.map((widget) => widget.dataset.choiceFile).filter(Boolean)));
+  const widgetsByFileAndRowKey = new Map();
+  widgets.forEach((widget) => {
+    const mapKey = widgetKey(widget);
+    widgetsByFileAndRowKey.set(mapKey, widget);
+  });
+
+  toolbars.forEach((toolbar) => {
+    const file = toolbar.dataset.choiceFile || '';
+    const exportButton = toolbar.querySelector('.unmatched-choice-export');
+    const importButton = toolbar.querySelector('.unmatched-choice-import');
+    const importInput = toolbar.querySelector('.unmatched-choice-import-input');
+    if (exportButton) {
+      exportButton.addEventListener('click', async function () {
+        toolbarStatus(toolbar, 'Preparing export…');
+        try {
+          const rows = await exportRowsForFile(file);
+          downloadJson(
+            file.replace(/_unmatched_choices\\.tsv$/i, '_unmatched_choices.json'),
+            {
+              schema_version: 1,
+              exported_at: new Date().toISOString(),
+              file: file,
+              rows: rows.map((row) => ({
+                row_key: payloadRowKey(row),
+                effect_meddra_id: row.effect_meddra_id || '',
+                effect_name: row.effect_name || '',
+                selected_candidate_rank: row.selected_candidate_rank || '',
+                selected_candidate_code: row.selected_candidate_code || '',
+                selected_candidate_name: row.selected_candidate_name || ''
+              }))
+            }
+          );
+          toolbarStatus(toolbar, 'Exported JSON');
+        } catch (_err) {
+          toolbarStatus(toolbar, 'Export failed');
+        }
+      });
+    }
+    if (importButton && importInput) {
+      importButton.addEventListener('click', function () {
+        importInput.click();
+      });
+      importInput.addEventListener('change', async function () {
+        const fileObj = importInput.files && importInput.files[0];
+        if (!fileObj) return;
+        toolbarStatus(toolbar, 'Importing…');
+        try {
+          const raw = await fileObj.text();
+          const payload = JSON.parse(raw);
+          const rows = Array.isArray(payload) ? payload : payload.rows;
+          if (!Array.isArray(rows)) {
+            throw new Error('invalid import');
+          }
+          let applied = 0;
+          for (const row of rows) {
+            const rowKey = payloadRowKey(row);
+            const widget = widgetsByFileAndRowKey.get(JSON.stringify([file, rowKey]));
+            if (!widget) continue;
+            applyPayload(widget, row);
+            const currentPayload = selectionPayload(widget);
+            saveLocal(widget, currentPayload);
+            try {
+              await saveRemote(widget, currentPayload);
+              setStatus(widget, 'Imported');
+            } catch (_err) {
+              setStatus(widget, 'Imported locally; file server unavailable');
+            }
+            applied += 1;
+          }
+          toolbarStatus(toolbar, applied ? ('Imported ' + applied + ' selections') : 'No matching rows in import');
+        } catch (_err) {
+          toolbarStatus(toolbar, 'Import failed');
+        } finally {
+          importInput.value = '';
+        }
+      });
+    }
+  });
+
+  files.forEach(async (file) => {
+    try {
+      const rows = await loadRemoteRows(file);
+      const byKey = new Map();
+      rows.forEach((row) => {
+        const key = JSON.stringify([
+          file,
+          payloadRowKey(row)
+        ]);
+        byKey.set(key, row);
+      });
+      widgets
+        .filter((widget) => widget.dataset.choiceFile === file)
+        .forEach((widget) => {
+          const saved = byKey.get(widgetKey(widget));
+          if (saved) {
+            applyPayload(widget, saved);
+            setStatus(widget, 'Loaded saved selection');
+          }
+        });
+    } catch (_err) {
+      widgets
+        .filter((widget) => widget.dataset.choiceFile === file)
+        .forEach((widget) => {
+          const current = widget.querySelector('.unmatched-choice-status');
+          if (current && !current.textContent) {
+            setStatus(widget, 'Local file save server not running');
+          }
+        });
+    }
+  });
+})();
+</script>
+""".strip()
+
+
+def write_unmatched_choice_file(path, unmatched_rows, ingredient_column, candidate_details_by_key):
+    output_path = Path(path).expanduser()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = []
+    primary_header = all_unmatched_ingredient_header(ingredient_column)
     if ingredient_column:
-        headers.append(ingredient_column_header(ingredient_column))
-    headers.extend(
+        fieldnames.append(primary_header)
+    fieldnames.extend(
         [
             "effect_meddra_id",
             "effect_name",
-            "FAERS cases",
-            "Max incidence / 1,000",
-            "Relative to avg",
-        ]
-    )
-    if evidence_column:
-        headers.append(evidence_column)
-    headers.extend(
-        [
+            "unmatched_pair_count",
+            "faers_case_count",
             "likely_reason_no_match",
-            "mapping_basis",
+            "selected_candidate_rank",
+            "selected_candidate_code",
+            "selected_candidate_name",
+            UNMATCHED_CHOICE_NOTES_COLUMN,
         ]
     )
+    for index in range(1, UNMATCHED_TOP_CANDIDATE_COUNT + 1):
+        fieldnames.extend(
+            [
+                f"candidate_{index}_code",
+                f"candidate_{index}_name",
+                f"candidate_{index}_sources",
+            ]
+        )
 
-    rows = []
+    existing_choices = load_existing_unmatched_choices(output_path)
+
+    with output_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter="\t")
+        writer.writeheader()
+        for row in sorted(unmatched_rows, key=lambda item: unmatched_rows_display_key(item, ingredient_column)):
+            primary_header, _primary_value, effect_meddra_id, effect_name, row_key = unmatched_choice_identity(
+                row,
+                ingredient_column,
+            )
+            existing = existing_choices.get(row_key, {})
+            rendered = {}
+            if ingredient_column:
+                rendered[primary_header] = format_value(row.get(ingredient_column))
+            rendered.update(
+                {
+                    "effect_meddra_id": effect_meddra_id,
+                    "effect_name": effect_name,
+                    "unmatched_pair_count": format_value(row.get("unmatched_pair_count"), "1"),
+                    "faers_case_count": format_value(row.get("faers_case_count"), "0"),
+                    "likely_reason_no_match": short_likely_reason_no_match(row),
+                    "selected_candidate_rank": existing.get("selected_candidate_rank", ""),
+                    "selected_candidate_code": existing.get("selected_candidate_code", ""),
+                    "selected_candidate_name": existing.get("selected_candidate_name", ""),
+                    UNMATCHED_CHOICE_NOTES_COLUMN: existing.get(UNMATCHED_CHOICE_NOTES_COLUMN, ""),
+                }
+            )
+            candidates = candidate_details_by_key.get(unmatched_candidate_lookup_key(row), [])
+            for index in range(1, UNMATCHED_TOP_CANDIDATE_COUNT + 1):
+                candidate = candidates[index - 1] if index <= len(candidates) else {}
+                rendered[f"candidate_{index}_code"] = format_value(candidate.get("code"), "")
+                rendered[f"candidate_{index}_name"] = format_value(candidate.get("name"), "")
+                rendered[f"candidate_{index}_sources"] = "|".join(candidate.get("sources") or [])
+            writer.writerow(rendered)
+
+
+def write_unmatched_candidate_export_csv(path, unmatched_rows, ingredient_column, candidate_details_by_key):
+    output_path = Path(path).expanduser()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = []
+    primary_header = all_unmatched_ingredient_header(ingredient_column)
+    if ingredient_column:
+        fieldnames.append(primary_header)
+    fieldnames.extend(
+        [
+            "effect_meddra_id",
+            "effect_name",
+            "likely_reason_no_match",
+        ]
+    )
+    for index in range(1, UNMATCHED_TOP_CANDIDATE_COUNT + 1):
+        fieldnames.extend(
+            [
+                f"candidate_{index}_code",
+                f"candidate_{index}_name",
+            ]
+        )
+
+    with output_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in sorted(unmatched_rows, key=lambda item: unmatched_rows_display_key(item, ingredient_column)):
+            rendered = {}
+            if ingredient_column:
+                rendered[primary_header] = format_value(row.get(ingredient_column))
+            rendered.update(
+                {
+                    "effect_meddra_id": format_value(row.get("effect_meddra_id"), ""),
+                    "effect_name": format_value(row.get("effect_name"), ""),
+                    "likely_reason_no_match": short_likely_reason_no_match(row),
+                }
+            )
+            candidates = candidate_details_by_key.get(unmatched_candidate_lookup_key(row), [])
+            for index in range(1, UNMATCHED_TOP_CANDIDATE_COUNT + 1):
+                candidate = candidates[index - 1] if index <= len(candidates) else {}
+                rendered[f"candidate_{index}_code"] = format_value(candidate.get("code"), "")
+                rendered[f"candidate_{index}_name"] = format_value(candidate.get("name"), "")
+            writer.writerow(rendered)
+
+
+def render_all_unmatched_pairs_section_html(
+    unmatched_rows,
+    ingredient_column,
+    evidence_column,
+    args=None,
+    candidate_details_by_key=None,
+    choice_file_name="",
+):
+    if candidate_details_by_key is None:
+        candidate_details_by_key = collect_unmatched_candidate_details(unmatched_rows, args) if args else {}
+    ingredient_header = all_unmatched_ingredient_header(ingredient_column)
+    headers = [
+        "effect_name",
+        "effect_meddra_id",
+        *([ingredient_header] if ingredient_column else []),
+        "Unmatched pairs",
+        *([evidence_column] if evidence_column else []),
+        "likely_reason_no_match",
+        UNMATCHED_TOP_CANDIDATE_HEADER,
+    ]
+    table_rows = []
     for row in sorted(unmatched_rows, key=lambda item: unmatched_rows_display_key(item, ingredient_column)):
+        candidate_details = candidate_details_by_key.get(unmatched_candidate_lookup_key(row), [])
         cells = []
-        if ingredient_column:
-            cells.append(format_value(row.get(ingredient_column)))
         cells.extend(
             [
-                format_value(row.get("effect_meddra_id")),
-                format_value(row.get("effect_name")),
-                format_value(row.get("faers_case_count"), "0"),
-                format_value(row.get("max_incidence_per_1000")),
-                format_value(row.get("max_multiple_of_avg")),
+                f"<td><code>{escape(format_value(row.get('effect_name')))}</code></td>",
+                f"<td><code>{escape(format_value(row.get('effect_meddra_id')))}</code></td>",
+            ]
+        )
+        if ingredient_column:
+            cells.append(f"<td><code>{escape(format_value(row.get(ingredient_column)))}</code></td>")
+        cells.extend(
+            [
+                f"<td><code>{escape(format_value(row.get('unmatched_pair_count'), '1'))}</code></td>",
             ]
         )
         if evidence_column:
-            cells.append(format_value(row.get(evidence_column)))
-        cells.extend(
-            [
-                infer_likely_reason_no_match(row),
-                format_value(row.get("meddra_snomed_mapping_confidence_basis"), "No retained MedDRA-SNOMED mapping"),
-            ]
+            cells.append(f"<td><code>{escape(format_value(row.get(evidence_column)))}</code></td>")
+        cells.append(f"<td>{escape(short_likely_reason_no_match(row))}</td>")
+        cells.append(
+            render_unmatched_choice_widget(
+                row,
+                ingredient_column,
+                candidate_details,
+                choice_file_name,
+            )
         )
-        rows.append(cells)
+        table_rows.append("<tr>" + "".join(cells) + "</tr>")
+
+    table_html = "\n".join(
+        [
+            "<table>",
+            "<thead><tr>"
+            + "".join(
+                (
+                    f"<th class=\"unmatched-candidates-column\">{escape(header)}</th>"
+                    if header == UNMATCHED_TOP_CANDIDATE_HEADER
+                    else f"<th>{escape(header)}</th>"
+                )
+                for header in headers
+            )
+            + "</tr></thead>",
+            "<tbody>",
+            *table_rows,
+            "</tbody>",
+            "</table>",
+        ]
+    )
 
     return "\n".join(
         [
             "<section id=\"all-unmatched-pairs\">",
-            f"<h2>All Unmatched Pairs ({len(rows)})</h2>",
+            f"<h2>All Unmatched MedDRA Codes ({len(table_rows)})</h2>",
             (
-                "<p>Complete list of unmatched drug-effect pairs after direct-source mapping and retained "
-                "MedDRA-parent fallback. This is the full unmatched set, not a sampled subset.</p>"
+                "<p>Deduplicated list of MedDRA concepts that still have no retained "
+                "<code>preferred_mapping_codes</code>. Each row represents one unmatched MedDRA code/name, with "
+                "<code>Unmatched pairs</code> showing how many drug-effect pairs collapsed into that concept row.</p>"
             ),
-            render_examples_html(headers, rows) if rows else "<p><em>No unmatched pairs.</em></p>",
+            (
+                unmatched_candidate_description(args)
+            ),
+            table_html if table_rows else "<p><em>No unmatched pairs.</em></p>",
             "</section>",
         ]
     )
 
 
-def collect_unmatched_local_umls_rows(unmatched_rows, ingredient_column, args):
-    results_by_term = {}
-    for effect_name in sorted({(row.get("effect_name") or "").strip() for row in unmatched_rows if (row.get("effect_name") or "").strip()}):
-        try:
-            candidates = local_umls_top_snomed_candidates(
-                effect_name,
-                search_url=args.local_umls_search_url,
-                limit=max(args.local_umls_search_limit, UNMATCHED_LOCAL_UMLS_TOP_N),
-                timeout_seconds=args.local_umls_search_timeout,
-                max_candidates=UNMATCHED_LOCAL_UMLS_TOP_N,
-                require_name_match=False,
-            )
-            if candidates:
-                results_by_term[effect_name] = {
-                    "status": "ok",
-                    "candidates": candidates[:UNMATCHED_LOCAL_UMLS_TOP_N],
-                }
-            else:
-                results_by_term[effect_name] = {
-                    "status": "no_snomed_results",
-                    "candidates": [],
-                }
-        except RuntimeError as exc:
-            results_by_term[effect_name] = {
-                "status": f"search_failed: {exc}",
-                "candidates": [],
-            }
-
-    rendered_rows = []
-    for row in sorted(unmatched_rows, key=lambda item: unmatched_rows_display_key(item, ingredient_column)):
-        effect_name = (row.get("effect_name") or "").strip()
-        result = results_by_term.get(effect_name, {"status": "no_snomed_results", "candidates": []})
-        if result["candidates"]:
-            for rank, candidate in enumerate(result["candidates"], start=1):
-                rendered_rows.append(
-                    {
-                        "ingredient": format_value(row.get(ingredient_column)) if ingredient_column else "",
-                        "effect_meddra_id": format_value(row.get("effect_meddra_id")),
-                        "effect_name": format_value(effect_name),
-                        "rank": str(rank),
-                        "candidate_code": format_value(candidate.get("code")),
-                        "candidate_name": format_value(candidate.get("name")),
-                        "status": "ok",
-                    }
-                )
-        else:
-            rendered_rows.append(
-                {
-                    "ingredient": format_value(row.get(ingredient_column)) if ingredient_column else "",
-                    "effect_meddra_id": format_value(row.get("effect_meddra_id")),
-                    "effect_name": format_value(effect_name),
-                    "rank": "",
-                    "candidate_code": "",
-                    "candidate_name": "",
-                    "status": result["status"],
-                }
-            )
-    return rendered_rows
-
-
-def render_unmatched_local_umls_section_html(unmatched_rows, ingredient_column, args):
-    headers = []
-    if ingredient_column:
-        headers.append(ingredient_column_header(ingredient_column))
-    headers.extend(
-        [
-            "effect_meddra_id",
-            "effect_name",
-            "candidate_rank",
-            "candidate_code",
-            "candidate_name",
-            "local_umls_status",
-        ]
-    )
-    rows = collect_unmatched_local_umls_rows(unmatched_rows, ingredient_column, args)
-    data_rows = []
-    for row in rows:
-        cells = []
-        if ingredient_column:
-            cells.append(row["ingredient"])
-        cells.extend(
-            [
-                row["effect_meddra_id"],
-                row["effect_name"],
-                row["rank"] or "(blank)",
-                row["candidate_code"] or "(blank)",
-                row["candidate_name"] or "(blank)",
-                row["status"],
-            ]
-        )
-        data_rows.append(cells)
-
-    return "\n".join(
-        [
-            "<section id=\"unmatched-local-umls-results\">",
-            (
-                f"<h2>Local UMLS SNOMED Results For Unmatched Pairs (top {UNMATCHED_LOCAL_UMLS_TOP_N} per pair)</h2>"
-            ),
-            (
-                "<p>For every unmatched pair, this table shows the top local UMLS API search results filtered to "
-                "SNOMED candidates only. Results are shown exactly as returned by the local search helper; they are "
-                "not auto-accepted by the mapping pipeline.</p>"
-            ),
-            render_examples_html(headers, data_rows) if data_rows else "<p><em>No unmatched pairs.</em></p>",
-            "</section>",
-        ]
-    )
-
-
-def render_summary_metrics_table(total_rows, preferred_rows, multiple_preferred_rows, unmatched_rows):
+def render_summary_metrics_table(
+    total_concepts,
+    preferred_concepts,
+    multiple_preferred_concepts,
+    unmatched_concepts,
+):
     def pct(count):
-        return f"{(count / total_rows * 100):.1f}%" if total_rows else "0.0%"
+        return f"{(count / total_concepts * 100):.1f}%" if total_concepts else "0.0%"
 
     return "\n".join(
         [
             "<table>",
-            "<thead><tr><th>Summary metric</th><th>Count</th><th>Share of total</th></tr></thead>",
-            "<tbody>",
-            f"<tr><td>Preferred mappings present</td><td>{preferred_rows}</td><td>{pct(preferred_rows)}</td></tr>",
             (
-                f"<tr><td>Pairs with multiple preferred mappings</td><td>{multiple_preferred_rows}</td>"
-                f"<td>{pct(multiple_preferred_rows)}</td></tr>"
+                "<thead><tr><th>Summary metric</th><th>Unique MedDRA concepts</th>"
+                "<th>Share of total concepts</th></tr></thead>"
             ),
-            f"<tr><td>Unmatched</td><td>{unmatched_rows}</td><td>{pct(unmatched_rows)}</td></tr>",
+            "<tbody>",
+            (
+                f"<tr><td>Preferred mappings present</td><td>{preferred_concepts}</td>"
+                f"<td>{pct(preferred_concepts)}</td></tr>"
+            ),
+            (
+                f"<tr><td>Concepts with multiple preferred mappings</td>"
+                f"<td>{multiple_preferred_concepts}</td><td>{pct(multiple_preferred_concepts)}</td></tr>"
+            ),
+            f"<tr><td>Unmatched</td><td>{unmatched_concepts}</td><td>{pct(unmatched_concepts)}</td></tr>",
             "</tbody>",
             "</table>",
         ]
@@ -3537,48 +5667,74 @@ def main():
     in_path = Path(args.in_path).resolve(strict=False)
     out_path = Path(args.out_path).resolve(strict=False)
     delimiter = args.delimiter.encode("utf-8").decode("unicode_escape")
+    progress_log(f"Report build: reading input from {in_path}")
 
     with open(in_path, "r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f, delimiter=delimiter)
         rows = list(reader)
         fieldnames = reader.fieldnames or []
+    progress_log(f"Report build: loaded {len(rows)} rows")
+    rows, local_umls_floor_row_count, local_umls_floor_concept_count = apply_local_umls_only_confidence_floor(
+        rows,
+        getattr(args, "local_umls_only_min_confidence_score", 0.0),
+    )
+    if local_umls_floor_row_count:
+        progress_log(
+            "Report build: demoted "
+            f"{local_umls_floor_row_count} Local-UMLS-only rows across "
+            f"{local_umls_floor_concept_count} MedDRA concepts using confidence floor "
+            f"{float(getattr(args, 'local_umls_only_min_confidence_score', 0.0)):.2f}"
+        )
 
     ingredient_column = resolve_ingredient_column(fieldnames, args.ingredient_column)
     ingredient_id_column = "ingredient_id" if "ingredient_id" in fieldnames else ""
     evidence_column = args.evidence_column if args.evidence_column in fieldnames else ""
     display_evidence_column = ""
-    reference_counts = load_reference_counts(
-        args.reference_counts,
-        args.reference_rxcui_column,
-        args.reference_setid_column,
-        args.reference_title_column,
-    )
-    reference_label_products = load_reference_label_products(
-        args.reference_counts,
-        args.reference_rxcui_column,
-        args.reference_setid_column,
-    )
-    dailymed_indications = load_dailymed_indications(args.dailymed_indications)
-    dailymed_reaction_support = load_dailymed_reaction_support(args.dailymed_reaction_support)
-    dailymed_adverse_reactions = load_dailymed_adverse_reactions(args.dailymed_adverse_reactions)
-    dailymed_available_set_ids = load_dailymed_available_set_ids(args.dailymed_adverse_reactions)
-    rxnorm_product_names = resolve_rxnorm_product_names(
-        collect_reference_product_rxcuis(reference_label_products),
-        args.rxnorm_product_cache,
-    )
+    reference_counts = {}
+    reference_label_products = {}
+    dailymed_indications = {}
+    dailymed_reaction_support = {}
+    dailymed_adverse_reactions = {}
+    dailymed_available_set_ids = {}
+    rxnorm_product_names = {}
+    if args.drug_summary_mode == "reactions":
+        progress_log("Report build: loading reference and DailyMed support files")
+        reference_counts = load_reference_counts(
+            args.reference_counts,
+            args.reference_rxcui_column,
+            args.reference_setid_column,
+            args.reference_title_column,
+        )
+        reference_label_products = load_reference_label_products(
+            args.reference_counts,
+            args.reference_rxcui_column,
+            args.reference_setid_column,
+        )
+        dailymed_indications = load_dailymed_indications(args.dailymed_indications)
+        dailymed_reaction_support = load_dailymed_reaction_support(args.dailymed_reaction_support)
+        dailymed_adverse_reactions = load_dailymed_adverse_reactions(args.dailymed_adverse_reactions)
+        dailymed_available_set_ids = load_dailymed_available_set_ids(args.dailymed_adverse_reactions)
+        rxnorm_product_names = resolve_rxnorm_product_names(
+            collect_reference_product_rxcuis(reference_label_products),
+            args.rxnorm_product_cache,
+        )
+        progress_log("Report build: reference and support files loaded")
+    else:
+        progress_log("Report build: matched FAERS mode selected; skipping DailyMed support files")
 
     total_rows = len(rows)
-    preferred_rows = sum(1 for row in rows if has_value(row, "preferred_mapping_codes"))
-    multiple_preferred_rows = sum(1 for row in rows if preferred_mapping_count(row) > 1)
-    mdr_parent_rows = sum(1 for row in rows if has_value(row, "mdr_parent_snomed_code"))
-    final_unmatched_rows = sum(
-        1
-        for row in rows
-        if not has_value(row, "preferred_mapping_codes") and not has_value(row, "mdr_parent_snomed_code")
-    )
     drug_summaries = {}
     mapping_source_counts = defaultdict(int)
     mapping_source_unique_counts = defaultdict(int)
+    concept_direct_sources = defaultdict(set)
+    concept_source_matches = defaultdict(set)
+    concept_mapping_status = defaultdict(
+        lambda: {
+            "preferred_mapping_present": False,
+            "multiple_preferred_mappings": False,
+            "unmatched": False,
+        }
+    )
     mapping_source_candidates = {
         source_key: empty_example_collector(args.examples)
         for source_key, _label in REPORT_SECTION_COLUMNS
@@ -3590,6 +5746,7 @@ def main():
     unmatched_best_rows = {}
     unmatched_all_rows = []
     total_unmatched_rows = 0
+    progress_log("Report build: scanning mapped rows and aggregating summary stats")
 
     for row in rows:
         if ingredient_column:
@@ -3693,7 +5850,7 @@ def main():
                     section_summary["full_support_reaction_count"] += 1
                 elif label_support_ratio not in (None, 0.0):
                     section_summary["partial_support_reaction_count"] += 1
-        if not row_has_any_mapping_signal(row):
+        if not has_value(row, "preferred_mapping_codes"):
             total_unmatched_rows += 1
             unmatched_all_rows.append(row)
             unmatched_key = (
@@ -3705,12 +5862,23 @@ def main():
             if current_unmatched is None or unmatched_rank_key < current_unmatched[0]:
                 unmatched_best_rows[unmatched_key] = (unmatched_rank_key, row)
         direct_keys = direct_mapping_source_keys(row)
+        concept_key = meddra_concept_key(row)
+        if concept_key != ("", ""):
+            concept_status = concept_mapping_status[concept_key]
+            if has_value(row, "preferred_mapping_codes"):
+                concept_status["preferred_mapping_present"] = True
+            if preferred_mapping_count(row) > 1:
+                concept_status["multiple_preferred_mappings"] = True
+            if not has_value(row, "preferred_mapping_codes"):
+                concept_status["unmatched"] = True
         if len(direct_keys) == 1:
-            mapping_source_unique_counts[direct_keys[0]] += 1
+            concept_direct_sources[concept_key].add(direct_keys[0])
+        elif direct_keys:
+            concept_direct_sources[concept_key].update(direct_keys)
         for source_key, _label in REPORT_SECTION_COLUMNS:
             if not row_matches_mapping_source(row, source_key):
                 continue
-            mapping_source_counts[source_key] += 1
+            concept_source_matches[concept_key].add(source_key)
             collect_ranked_example_row(
                 mapping_source_candidates[source_key],
                 row,
@@ -3728,6 +5896,37 @@ def main():
                         ingredient_column,
                         evidence_column,
                     )
+
+    progress_log(
+        "Report build: summary scan complete; "
+        f"total_rows={total_rows}, unmatched_rows={total_unmatched_rows}, "
+        f"unique_unmatched_concepts={len(unmatched_best_rows)}"
+    )
+
+    total_meddra_concepts = len(
+        {
+            concept_key
+            for concept_key in (meddra_concept_key(row) for row in rows)
+            if concept_key != ("", "")
+        }
+    )
+    preferred_concepts = sum(
+        1 for concept_status in concept_mapping_status.values() if concept_status["preferred_mapping_present"]
+    )
+    multiple_preferred_concepts = sum(
+        1 for concept_status in concept_mapping_status.values() if concept_status["multiple_preferred_mappings"]
+    )
+    unmatched_concepts = sum(1 for concept_status in concept_mapping_status.values() if concept_status["unmatched"])
+    for concept_key, matched_sources in concept_source_matches.items():
+        for source_key in matched_sources:
+            mapping_source_counts[source_key] += 1
+        direct_sources = {
+            source_key
+            for source_key in concept_direct_sources.get(concept_key, set())
+            if source_key in dict(MAPPING_SOURCE_COLUMNS)
+        }
+        if len(direct_sources) == 1:
+            mapping_source_unique_counts[next(iter(direct_sources))] += 1
 
     if args.drug_summary_mode == "reactions":
         drug_summaries = build_dailymed_drug_summaries(
@@ -3786,6 +5985,11 @@ def main():
         row
         for _rank_key, row in sorted(unmatched_best_rows.values(), key=lambda item: item[0])
     ]
+    unmatched_concept_rows = aggregate_unmatched_rows_by_meddra(
+        unmatched_all_rows,
+        ingredient_column,
+        display_evidence_column,
+    )
     unmatched_section_html = render_unmatched_section_html(
         total_unmatched_rows=total_unmatched_rows,
         unique_unmatched_rows=len(deduped_unmatched_rows),
@@ -3795,8 +5999,62 @@ def main():
         manual_section_path=args.manual_unmatched_section,
         args=args,
     )
-    mdr_parent_threshold_analysis = analyze_mdr_parent_thresholds(rows, args)
     out_path = Path(args.out_path).expanduser()
+    unmatched_choice_path = (
+        Path(args.unmatched_choice_out).expanduser()
+        if args.unmatched_choice_out
+        else unmatched_choice_output_path(out_path)
+    )
+    args.unmatched_choice_out = str(unmatched_choice_path)
+    reused_unmatched_candidate_details = {}
+    delta_unmatched_rows = unmatched_concept_rows
+    if getattr(args, "reuse_existing_unmatched_candidates", False):
+        current_unmatched_keys = {
+            unmatched_candidate_lookup_key(row)
+            for row in unmatched_concept_rows
+        }
+        existing_candidate_details = load_existing_unmatched_candidate_details(unmatched_choice_path)
+        reused_unmatched_candidate_details = {
+            key: value
+            for key, value in existing_candidate_details.items()
+            if key in current_unmatched_keys
+        }
+        delta_unmatched_rows = [
+            row
+            for row in unmatched_concept_rows
+            if unmatched_candidate_lookup_key(row) not in reused_unmatched_candidate_details
+        ]
+        progress_log(
+            "Report build: unmatched candidate delta mode enabled; reusing "
+            f"{len(reused_unmatched_candidate_details)} concepts and generating "
+            f"{len(delta_unmatched_rows)} new concepts"
+        )
+    progress_log(
+        f"Report build: generating unmatched candidate details for {len(delta_unmatched_rows)} concepts"
+    )
+    unmatched_candidate_details = dict(reused_unmatched_candidate_details)
+    unmatched_candidate_details.update(
+        collect_unmatched_candidate_details(delta_unmatched_rows, args)
+    )
+    progress_log("Report build: analyzing MedDRA parent fallback thresholds")
+    mdr_parent_threshold_analysis = analyze_mdr_parent_thresholds(rows, args)
+    progress_log(f"Report build: writing unmatched choice TSV to {unmatched_choice_path}")
+    write_unmatched_choice_file(
+        unmatched_choice_path,
+        unmatched_concept_rows,
+        ingredient_column,
+        unmatched_candidate_details,
+    )
+    progress_log(
+        "Report build: writing unmatched top-candidate CSV to "
+        f"{unmatched_candidate_export_output_path(unmatched_choice_path)}"
+    )
+    write_unmatched_candidate_export_csv(
+        unmatched_candidate_export_output_path(unmatched_choice_path),
+        unmatched_concept_rows,
+        ingredient_column,
+        unmatched_candidate_details,
+    )
     parent_report_path = mdr_parent_report_output_path(out_path)
     html_output = html_document_prefix(args.title)
     generated_at = datetime.now(timezone.utc).isoformat()
@@ -3808,47 +6066,49 @@ def main():
         "output_path": str(out_path),
         "title": args.title,
         "total_rows": total_rows,
-        "preferred_rows": preferred_rows,
-        "multiple_preferred_rows": multiple_preferred_rows,
-        "unmatched_rows": final_unmatched_rows,
+        "total_meddra_concepts": total_meddra_concepts,
+        "preferred_concepts": preferred_concepts,
+        "multiple_preferred_concepts": multiple_preferred_concepts,
+        "unmatched_concepts": unmatched_concepts,
+        "local_umls_only_min_confidence_score": float(
+            getattr(args, "local_umls_only_min_confidence_score", 0.0) or 0.0
+        ),
+        "local_umls_demoted_rows": local_umls_floor_row_count,
+        "local_umls_demoted_concepts": local_umls_floor_concept_count,
     }
     html_output.append(render_html_provenance_comment(main_provenance_metadata))
 
     mapping_body_sections = [
         render_top_faers_reactions_table(rows, ingredient_column),
-        "<h2>Mapping Source Coverage</h2>",
+        "<h2>Mapping Source Coverage for MedDRA-to-SNOMED Mapping</h2>",
         (
-            "<p><strong>Only-source contribution</strong> counts drug-effect pairs where that source was the only "
-            "direct mapping source present among UMLS/String text match, MedDRA-&gt;SNOMED, "
+            "<p>This section summarizes source coverage for resolving MedDRA terms to SNOMED concepts. "
+            "<strong>Only-source contribution</strong> counts unique MedDRA concepts where that source was the "
+            "only direct MedDRA-to-SNOMED mapping source present among UMLS/String text match, MedDRA-&gt;SNOMED, "
             "SNOMED-&gt;MedDRA, OHDSI, and PubMedBERT semantic similarity.</p>"
         ),
         render_mapping_source_summary_table(
             mapping_source_counts,
-            total_rows,
+            total_meddra_concepts,
             mapping_source_unique_counts,
         ),
         render_summary_metrics_table(
-            total_rows,
-            preferred_rows,
-            multiple_preferred_rows,
-            final_unmatched_rows,
-        ),
-        render_mapping_source_section_html(
-            "umls_api_codes",
-            mapping_source_counts,
-            mapping_source_examples,
-            total_rows,
-        ),
-        render_mapping_source_section_html(
-            "snomed_broader_codes",
-            mapping_source_counts,
-            mapping_source_examples,
-            total_rows,
+            total_meddra_concepts,
+            preferred_concepts,
+            multiple_preferred_concepts,
+            unmatched_concepts,
         ),
         "<h2>Representative Mapping Examples</h2>",
         (
             "<p>Representative mapped drug-effect pairs across the direct mapping sources, including pairs supported "
             "by multiple sources.</p>"
+        ),
+        (
+            "<p><em>Report-stage Local UMLS confidence floor applied:</em> retained mappings supported only by "
+            f"Local UMLS search and scoring below <code>{float(getattr(args, 'local_umls_only_min_confidence_score', 0.0) or 0.0):.2f}</code> "
+            "were treated as unmatched before candidate generation.</p>"
+            if float(getattr(args, "local_umls_only_min_confidence_score", 0.0) or 0.0) > 0.0
+            else ""
         ),
         render_combined_mapping_examples_table(
             sampled_mapping_source_rows,
@@ -3859,24 +6119,18 @@ def main():
         ),
         unmatched_section_html,
         (
-            "<p>Retained MedDRA parent fallback suggestions are not counted as direct-source coverage. "
-            f"They are summarized in a separate report: <a href=\"{escape(parent_report_path.name)}\">"
+            "<p>Broader MedDRA-parent suggestions are folded into the unmatched candidate shortlist rather than "
+            "counted as Mapping Source Coverage. The retained parent-fallback artifact, when present in the mapped "
+            f"CSV, remains available separately: <a href=\"{escape(parent_report_path.name)}\">"
             "MedDRA parent mapping report</a>.</p>"
         ),
-        render_worst_mappings_section(
-            rows,
-            ingredient_column,
-            max(args.examples, WORST_MAPPING_EXAMPLE_COUNT),
-        ),
         render_all_unmatched_pairs_section_html(
-            unmatched_all_rows,
+            unmatched_concept_rows,
             ingredient_column,
             display_evidence_column,
-        ),
-        render_unmatched_local_umls_section_html(
-            unmatched_all_rows,
-            ingredient_column,
             args,
+            unmatched_candidate_details,
+            unmatched_choice_path.name,
         ),
     ]
 
@@ -3889,13 +6143,6 @@ def main():
                     "aggregated to the ingredient level. All indication and adverse reaction terms are "
                     "mapped to SNOMED.</p>"
                 ),
-                render_reaction_drug_summary_table(
-                    drug_summaries,
-                    total_rows,
-                    ingredient_column,
-                    rxnorm_product_names,
-                ),
-                render_adverse_reaction_index_table(drug_summaries),
                 *mapping_body_sections,
             ]
         )
@@ -3910,6 +6157,7 @@ def main():
         )
 
     html_output.extend(["</body>", "</html>"])
+    progress_log(f"Report build: writing main HTML report to {out_path}")
     with open(out_path, "w", encoding="utf-8", newline="") as f:
         f.write("\n".join(html_output))
 
@@ -3937,6 +6185,7 @@ def main():
             "report_kind": "mdr_parent",
         },
     )
+    progress_log(f"Report build: writing MedDRA parent HTML report to {parent_report_path}")
     print(f"Wrote {out_path}.")
     print(f"Wrote {parent_report_path}.")
 

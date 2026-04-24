@@ -19,8 +19,7 @@
     "required_sections": [
       "Most Relevant Reactions By Ingredient",
       "Unmatched",
-      "All Unmatched Pairs",
-      "Local UMLS SNOMED Results For Unmatched Pairs"
+      "All Unmatched MedDRA Codes"
     ]
   }
 }

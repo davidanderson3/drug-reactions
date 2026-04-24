@@ -658,20 +658,47 @@ def render_matched_drugs_table(matched_drugs):
 
 def render_method_section(use_canonical_overlay, allowed_concept_types):
     if use_canonical_overlay:
+        include_indications = not allowed_concept_types or "indication" in allowed_concept_types
+        include_adverse = not allowed_concept_types or "adverse_reaction" in allowed_concept_types
+        include_boxed = not allowed_concept_types or "boxed_warning" in allowed_concept_types
+
+        scope_parts = []
+        if include_indications:
+            scope_parts.append("indications from the Indications and Usage section")
+        if include_adverse:
+            scope_parts.append(
+                "adverse reactions from the Adverse Reactions section using paragraph, list, and table parsing with term normalization"
+            )
+        if include_boxed:
+            scope_parts.append("boxed warnings from explicit boxed-warning headings and warning text")
+
+        if not scope_parts:
+            scope_sentence = (
+                "<p>This reviewed report is filtered to the selected concept types from the current GLP-1 DailyMed labels.</p>"
+            )
+        elif len(scope_parts) == 1:
+            scope_sentence = f"<p>This reviewed report includes {scope_parts[0]}. The source section context is retained for each concept.</p>"
+        elif len(scope_parts) == 2:
+            scope_sentence = (
+                f"<p>This reviewed report includes {scope_parts[0]} and {scope_parts[1]}. "
+                "The source section context is retained for each concept.</p>"
+            )
+        else:
+            scope_sentence = (
+                f"<p>This reviewed report includes {scope_parts[0]}, {scope_parts[1]}, and {scope_parts[2]}. "
+                "The source section context is retained for each concept.</p>"
+            )
+
         parts = [
             "<h2>Extraction Method</h2>",
             (
                 "<p>We start with the current DailyMed label for each GLP-1 product and extract concepts from that "
                 "label.</p>"
             ),
-            (
-                "<p>Indications are extracted from the Indications and Usage section of the current DailyMed label, "
-                "and adverse reactions are extracted from the Adverse Reactions section using paragraph, list, and "
-                "table parsing with term normalization. The source section context is retained for each concept.</p>"
-            ),
+            scope_sentence,
             (
                 "<p>The report displays a reviewed per-label canonical concept list derived from the raw extraction "
-                "output. For the indications and adverse-reaction views, the displayed concept text preserves the "
+                "output. For the filtered indication, adverse-reaction, and boxed-warning views, the displayed concept text preserves the "
                 "exact extracted label wording. Other section-specific review rules may still normalize or drop "
                 "concepts, selected section headings can add extra concepts, and surviving rows are deduplicated "
                 "within each label by canonical term, bucket, and concept type.</p>"

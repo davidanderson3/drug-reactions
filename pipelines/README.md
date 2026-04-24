@@ -1,15 +1,15 @@
 # Pipelines
 
-This repo is now surfaced around the two active workflows:
+This repo is surfaced around the two report-producing workflows that matter here:
 
-- `glp1_onsides/`: current GLP-1 OnSIDES label-evidence pipeline
-- `glp1_offsides/`: current GLP-1 OFFSIDES reporting-signal pipeline
-- `glp1_faers/`: canonical GLP-1 FAERS mapping/report pipeline
+- `glp1_faers/`: GLP-1 FAERS compare pipeline
+- `glp1_dailymed/`: GLP-1 DailyMed label-concepts pipeline
 
-Each pipeline folder groups:
+These are the two pipelines that own the report outputs most likely to be inspected:
 
-- `inputs/`: key reference inputs
-- `scripts/`: entry points and core build steps
-- `outputs/`: current artifacts you are likely to inspect
+- `outputs/reports/faers_glp1_report.html`
+- `outputs/reports/drug_label_glp-1_reactions_indications.html`
 
-Older cross-cutting or legacy outputs have been moved under `outputs/archive/`.
+Other historical or supporting workflows still exist in the repo, but they are not the primary pipeline surface for these reports.
+
+Archived pipeline docs now live under `pipelines/archive/`.

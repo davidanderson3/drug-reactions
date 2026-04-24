@@ -453,6 +453,11 @@ def split_csv_values(value):
     return [item.strip() for item in (value or "").split("|") if item.strip()]
 
 
+def first_csv_value(value):
+    values = split_csv_values(value)
+    return values[0] if values else ""
+
+
 def load_csv(path):
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
         return list(csv.DictReader(handle))
@@ -842,8 +847,10 @@ def section_title_additions(reference_products, full_label_rows):
         ingredient_name = (row.get("ingredient_name") or "").strip()
         set_id = (row.get("set_id") or "").strip()
         reference_entry = reference_products.get((ingredient_id, set_id), {})
-        section_number = (row.get("section_number") or "").strip()
         title = (row.get("subsection_title") or row.get("section_title") or "").strip()
+        section_number = (row.get("section_number") or "").strip()
+        if not section_number and "risk of thyroid c cell tumors" in normalize_text(title):
+            section_number = "1"
         normalized_title = normalize_text(title)
 
         if section_number == "1" and "risk of thyroid c cell tumors" in normalized_title:
@@ -1276,12 +1283,17 @@ def write_csv(path, fieldnames, rows):
 def by_label_output_rows(rows):
     output = []
     for row in rows:
-        if row.get("concept_type") not in {"indication", "adverse_reaction"}:
+        if row.get("concept_type") not in {"indication", "adverse_reaction", "boxed_warning"}:
             continue
         record = dict(row)
         record["extracted_term"] = record.pop("canonical_term", "")
         record["mapping_quality_rating"] = (
             record.get("mapping_quality_rating") or record.get("resolver_mapping_confidence") or ""
+        )
+        record["snomed_name"] = (
+            first_csv_value(record.get("resolver_preferred_strings"))
+            if (record.get("target_vocab") or "").strip() == "SNOMEDCT_US"
+            else ""
         )
         output.append(record)
     return output
@@ -1336,6 +1348,7 @@ def main():
         "concept_type",
         "target_vocab",
         "target_code",
+        "snomed_name",
         "mapping_status",
         "mapping_quality_rating",
     ]
@@ -1357,6 +1370,7 @@ def main():
             "interaction_headings",
             "decision_reason",
             *MAPPING_FIELD_NAMES,
+            "snomed_name",
         ],
         by_label_output,
     )

@@ -1,13 +1,16 @@
-# GLP-1 FAERS Pipeline
+# Archived GLP-1 FAERS Mapped-TSV Pipeline
 
-This is the canonical dependency chain for the GLP-1 FAERS mapping report.
+This is the archived legacy dependency chain for the mapped-TSV GLP-1 FAERS report. It is retained for audit/debug work, but it no longer owns `outputs/reports/glp1_target_faers.html`.
 
 ## Artifacts
 
-- Canonical mapped TSV:
-  - `outputs/tables/glp1_target_faers_mapped.tsv`
-- Canonical HTML report:
-  - `outputs/reports/glp1_target_faers.html`
+- Legacy mapped CSV:
+  - `outputs/tables/faers_glp1_report_mapped.csv`
+  - `outputs/tables/faers_glp1_report_mapped_derivative.csv`
+- Archived legacy HTML report:
+  - `outputs/archive/reports/glp1_target_faers_legacy_canonical.html`
+- Archived legacy MedDRA-parent sidecar:
+  - `outputs/archive/reports/glp1_target_faers_legacy_canonical_mdr_parent.html`
 - Validation config:
   - `pipelines/glp1_faers/validation.json`
 - Provenance sidecars:
@@ -16,13 +19,15 @@ This is the canonical dependency chain for the GLP-1 FAERS mapping report.
 
 ## Direct Dependencies
 
-`glp1_target_faers.html` depends on:
+The archived legacy HTML report depends on:
 
-- `outputs/tables/glp1_target_faers_mapped.tsv`
+- `outputs/tables/faers_glp1_report_mapped.csv`
 - `data/reference/glp1_target_drugs.csv`
-- current DailyMed adverse-reaction caches used by the report builder
 
-`glp1_target_faers_mapped.tsv` depends on:
+The FAERS compare report is intended to summarize FAERS-derived reactions. It should not require DailyMed-derived
+indication or adverse-reaction caches unless you explicitly run the report builder in the separate label-summary mode.
+
+`faers_glp1_report_mapped.csv` depends on:
 
 - `outputs/tables/glp1_target_faers_input.tsv`
 - `scripts/map_drug_effect_pairs_snomed.py`
@@ -31,14 +36,19 @@ This is the canonical dependency chain for the GLP-1 FAERS mapping report.
 
 ## Approved Commands
 
-Use only these canonical targets for the GLP-1 FAERS report:
+Use only these archived legacy targets for the mapped-TSV GLP-1 FAERS report:
 
 - `make glp1-map-full`
 - `make glp1-report`
 - `make glp1-validate`
 - `make glp1-refresh`
 
-These targets rebuild to temporary files first, validate counts and required sections, then promote the outputs into place.
+These targets rebuild to temporary files first, validate counts and required sections, then promote the outputs into the archive path.
+
+## Ownership Guard
+
+- `outputs/reports/glp1_target_faers.html` is reserved for the active FAERS report workflow and must not be overwritten by this pipeline.
+- `make glp1-report` now writes only to `outputs/archive/reports/glp1_target_faers_legacy_canonical.html`.
 
 ## Script Tiers
 

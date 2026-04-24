@@ -6,6 +6,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
+from _light_stemming import light_stem_token
 from _paths import repo_path
 
 
@@ -27,6 +28,28 @@ LOCAL_UMLS_NAME_MATCH_STOPWORDS = {
     "with",
     "without",
 }
+LOCAL_UMLS_GENERIC_CANDIDATE_EXTRA_TOKENS = {
+    light_stem_token(token)
+    for token in (
+        "abnormality",
+        "condition",
+        "disease",
+        "disorder",
+        "event",
+        "finding",
+        "reaction",
+        "status",
+        "symptom",
+        "syndrome",
+    )
+}
+LOCAL_UMLS_GENERIC_TERM_MISSING_TOKENS = {
+    light_stem_token(token)
+    for token in (
+        "test",
+        "tests",
+    )
+}
 
 
 def normalize_local_umls_text(value):
@@ -37,7 +60,7 @@ def normalize_local_umls_text(value):
 
 def local_umls_match_tokens(value):
     return {
-        token
+        light_stem_token(token)
         for token in normalize_local_umls_text(value).split()
         if token and token not in LOCAL_UMLS_NAME_MATCH_STOPWORDS
     }
@@ -109,7 +132,9 @@ def candidate_name_matches_term(term, candidate_name):
         return False
     if normalized_name == normalized_term:
         return True
-    if normalized_term in normalized_name or normalized_name in normalized_term:
+    collapsed_term = "".join(char for char in normalized_term if char.isalnum())
+    collapsed_name = "".join(char for char in normalized_name if char.isalnum())
+    if collapsed_term and collapsed_term == collapsed_name:
         return True
     term_tokens = local_umls_match_tokens(term)
     candidate_tokens = local_umls_match_tokens(candidate_name)
@@ -117,9 +142,9 @@ def candidate_name_matches_term(term, candidate_name):
         return False
     if term_tokens == candidate_tokens:
         return True
-    if term_tokens <= candidate_tokens and len(candidate_tokens - term_tokens) <= 1:
+    if term_tokens <= candidate_tokens and (candidate_tokens - term_tokens) <= LOCAL_UMLS_GENERIC_CANDIDATE_EXTRA_TOKENS:
         return True
-    if candidate_tokens <= term_tokens and len(term_tokens - candidate_tokens) <= 1:
+    if candidate_tokens <= term_tokens and (term_tokens - candidate_tokens) <= LOCAL_UMLS_GENERIC_TERM_MISSING_TOKENS:
         return True
     return False
 

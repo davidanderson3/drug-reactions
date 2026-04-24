@@ -12,7 +12,7 @@ from _paths import repo_path
 
 
 DEFAULT_CONFIG_PATH = repo_path("pipelines", "glp1_faers", "validation.json")
-DEFAULT_MAPPED_TSV_PATH = repo_path("outputs", "tables", "glp1_target_faers_mapped.tsv")
+DEFAULT_MAPPED_TSV_PATH = repo_path("outputs", "tables", "faers_glp1_report_mapped.csv")
 DEFAULT_MAPPED_PROVENANCE_PATH = repo_path(
     "outputs",
     "metadata",
@@ -71,10 +71,37 @@ def split_codes(value):
 
 
 def compute_mapped_metrics(mapped_tsv_path):
+    mapped_tsv_path = Path(mapped_tsv_path)
+    delimiter = "\t" if mapped_tsv_path.suffix.lower() == ".tsv" else ","
     with open(mapped_tsv_path, "r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f, delimiter="\t")
+        reader = csv.DictReader(f, delimiter=delimiter)
         rows = list(reader)
         fieldnames = reader.fieldnames or []
+
+    concept_status = {}
+    for row in rows:
+        concept_key = (
+            (row.get("effect_meddra_id") or "").strip(),
+            (row.get("effect_name") or "").strip(),
+        )
+        if concept_key == ("", ""):
+            continue
+        status = concept_status.setdefault(
+            concept_key,
+            {
+                "preferred_concepts": False,
+                "multiple_preferred_concepts": False,
+                "unmatched_concepts": False,
+            },
+        )
+        if (row.get("preferred_mapping_codes") or "").strip():
+            status["preferred_concepts"] = True
+        if len(split_codes(row.get("preferred_mapping_codes"))) > 1:
+            status["multiple_preferred_concepts"] = True
+        if not (row.get("preferred_mapping_codes") or "").strip() and not (
+            row.get("mdr_parent_snomed_code") or ""
+        ).strip():
+            status["unmatched_concepts"] = True
 
     preferred_rows = sum(
         1 for row in rows if (row.get("preferred_mapping_codes") or "").strip()
@@ -90,6 +117,12 @@ def compute_mapped_metrics(mapped_tsv_path):
         "preferred_rows": preferred_rows,
         "multiple_preferred_rows": multiple_preferred_rows,
         "unmatched_rows": unmatched_rows,
+        "total_meddra_concepts": len(concept_status),
+        "preferred_concepts": sum(1 for status in concept_status.values() if status["preferred_concepts"]),
+        "multiple_preferred_concepts": sum(
+            1 for status in concept_status.values() if status["multiple_preferred_concepts"]
+        ),
+        "unmatched_concepts": sum(1 for status in concept_status.values() if status["unmatched_concepts"]),
         "fieldnames": fieldnames,
     }
 
@@ -137,9 +170,9 @@ def validate_mapped_metrics(metrics, config):
 
 def extract_report_summary_metrics(report_html):
     labels = {
-        "preferred_rows": "Preferred mappings present",
-        "multiple_preferred_rows": "Pairs with multiple preferred mappings",
-        "unmatched_rows": "Unmatched",
+        "preferred_concepts": "Preferred mappings present",
+        "multiple_preferred_concepts": "Concepts with multiple preferred mappings",
+        "unmatched_concepts": "Unmatched",
     }
     metrics = {}
     for key, label in labels.items():
@@ -166,7 +199,7 @@ def validate_report_html(report_html_path, mapped_metrics, config):
     if not report_metrics:
         errors.append("report summary metrics table could not be parsed")
     else:
-        for key in ("preferred_rows", "multiple_preferred_rows", "unmatched_rows"):
+        for key in ("preferred_concepts", "multiple_preferred_concepts", "unmatched_concepts"):
             if report_metrics.get(key) != mapped_metrics.get(key):
                 errors.append(
                     f"report {key}={report_metrics.get(key)} does not match mapped TSV {key}={mapped_metrics.get(key)}"
@@ -237,9 +270,9 @@ def main():
         print(
             "report_html",
             f"path={report_path}",
-            f"preferred_rows={report_metrics.get('preferred_rows', 'n/a')}",
-            f"multiple_preferred_rows={report_metrics.get('multiple_preferred_rows', 'n/a')}",
-            f"unmatched_rows={report_metrics.get('unmatched_rows', 'n/a')}",
+            f"preferred_concepts={report_metrics.get('preferred_concepts', 'n/a')}",
+            f"multiple_preferred_concepts={report_metrics.get('multiple_preferred_concepts', 'n/a')}",
+            f"unmatched_concepts={report_metrics.get('unmatched_concepts', 'n/a')}",
         )
         if args.report_provenance_out:
             write_json(

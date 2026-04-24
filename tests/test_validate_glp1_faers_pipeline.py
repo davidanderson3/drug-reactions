@@ -74,16 +74,16 @@ class ValidateGlp1FaersPipelineTests(unittest.TestCase):
         html = (
             "<table><tbody>"
             "<tr><td>Preferred mappings present</td><td>4325</td><td>82.6%</td></tr>"
-            "<tr><td>Pairs with multiple preferred mappings</td><td>18</td><td>0.3%</td></tr>"
+            "<tr><td>Concepts with multiple preferred mappings</td><td>18</td><td>0.3%</td></tr>"
             "<tr><td>Unmatched</td><td>912</td><td>17.4%</td></tr>"
             "</tbody></table>"
         )
         self.assertEqual(
             extract_report_summary_metrics(html),
             {
-                "preferred_rows": 4325,
-                "multiple_preferred_rows": 18,
-                "unmatched_rows": 912,
+                "preferred_concepts": 4325,
+                "multiple_preferred_concepts": 18,
+                "unmatched_concepts": 912,
             },
         )
 
@@ -95,11 +95,10 @@ class ValidateGlp1FaersPipelineTests(unittest.TestCase):
                     [
                         "<h2>Most Relevant Reactions By Ingredient</h2>",
                         "<h2>Unmatched</h2>",
-                        "<h2>All Unmatched Pairs</h2>",
-                        "<h2>Local UMLS SNOMED Results For Unmatched Pairs</h2>",
+                        "<h2>All Unmatched MedDRA Codes</h2>",
                         "<table><tbody>",
                         "<tr><td>Preferred mappings present</td><td>4325</td><td>82.6%</td></tr>",
-                        "<tr><td>Pairs with multiple preferred mappings</td><td>18</td><td>0.3%</td></tr>",
+                        "<tr><td>Concepts with multiple preferred mappings</td><td>18</td><td>0.3%</td></tr>",
                         "<tr><td>Unmatched</td><td>912</td><td>17.4%</td></tr>",
                         "</tbody></table>",
                     ]
@@ -109,20 +108,19 @@ class ValidateGlp1FaersPipelineTests(unittest.TestCase):
             errors, report_metrics = validate_report_html(
                 report_path,
                 {
-                    "preferred_rows": 4325,
-                    "multiple_preferred_rows": 18,
-                    "unmatched_rows": 912,
+                    "preferred_concepts": 4325,
+                    "multiple_preferred_concepts": 18,
+                    "unmatched_concepts": 912,
                 },
                 {
                     "report_html": {
                         "required_sections": [
                             "Most Relevant Reactions By Ingredient",
                             "Unmatched",
-                            "All Unmatched Pairs",
-                            "Local UMLS SNOMED Results For Unmatched Pairs",
+                            "All Unmatched MedDRA Codes",
                         ]
                     }
                 },
             )
         self.assertEqual(errors, [])
-        self.assertEqual(report_metrics["unmatched_rows"], 912)
+        self.assertEqual(report_metrics["unmatched_concepts"], 912)

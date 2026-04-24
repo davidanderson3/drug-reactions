@@ -11,6 +11,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 from _cache_utils import cache_is_fresh, load_or_build_gzip_pickle
+from _light_stemming import light_stem_token
 from _paths import default_mrconso_path, repo_path
 
 
@@ -160,15 +161,7 @@ def stem_lexical_token(token):
     token = LEXICAL_TOKEN_CANONICAL.get(token, token)
     if token.isdigit():
         return token
-    if token in LEXICAL_NO_STEM_TOKENS:
-        return token
-    if token.endswith("ies") and len(token) > 4:
-        return token[:-3] + "y"
-    if token.endswith("es") and len(token) > 4:
-        return token[:-2]
-    if token.endswith("s") and len(token) > 3 and not token.endswith("ss"):
-        return token[:-1]
-    return token
+    return light_stem_token(token, no_stem_tokens=LEXICAL_NO_STEM_TOKENS)
 
 
 def lexical_tokens(value):

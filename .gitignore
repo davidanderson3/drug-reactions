@@ -8,3 +8,7 @@ nSIDES for REAL-KG/*
 tools/*
 SnomedCT_ManagedServiceUS_PRODUCTION_US1000124_20260301T120000Z*
 pipelines/glp1_offsides/outputs/*
+_unmatched_choices.tsv
+pipelines/archive
+offsides
+onsides

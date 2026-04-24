@@ -6,7 +6,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from snomed_combined_coverage import lexical_lookup_key, preferred_mapping_codes  # noqa: E402
+from snomed_combined_coverage import lexical_lookup_key, lexical_token_set_key, preferred_mapping_codes  # noqa: E402
 
 
 class SnomedCombinedCoverageTests(unittest.TestCase):
@@ -14,6 +14,12 @@ class SnomedCombinedCoverageTests(unittest.TestCase):
         self.assertEqual(
             lexical_lookup_key("Delayed recovery from anaesthesia"),
             lexical_lookup_key("Delayed recovery from anesthesia"),
+        )
+
+    def test_lexical_lookup_key_applies_basic_stemming_for_longer_words(self):
+        self.assertEqual(
+            lexical_token_set_key("Sensitive skin"),
+            lexical_token_set_key("Skin sensitivity"),
         )
 
     def test_preferred_mapping_collapses_duplicate_labels(self):

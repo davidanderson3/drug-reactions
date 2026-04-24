@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -6,10 +7,37 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from suggest_unmapped_snomed import suggest_from_snomed_broader  # noqa: E402
+from suggest_unmapped_snomed import (  # noqa: E402
+    discover_rf2_files,
+    discover_rf2_relationship_file,
+    suggest_from_snomed_broader,
+)
 
 
 class SuggestUnmappedSnomedTests(unittest.TestCase):
+    def test_discover_rf2_files_can_use_sibling_full_refset_from_snapshot_root(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            release_root = Path(tmpdir) / "SnomedCT_Test"
+            snapshot_root = release_root / "Snapshot"
+            terminology_dir = snapshot_root / "Terminology"
+            terminology_dir.mkdir(parents=True)
+            (terminology_dir / "sct2_Description_Snapshot-en_TEST.txt").write_text("", encoding="utf-8")
+            (terminology_dir / "sct2_Concept_Snapshot-en_TEST.txt").write_text("", encoding="utf-8")
+            (terminology_dir / "sct2_Relationship_Snapshot-en_TEST.txt").write_text("", encoding="utf-8")
+
+            full_language_dir = release_root / "Full" / "Refset" / "Language"
+            full_language_dir.mkdir(parents=True)
+            expected_language = full_language_dir / "der2_cRefset_LanguageFull-en_TEST.txt"
+            expected_language.write_text("", encoding="utf-8")
+
+            description_path, concept_path, language_path = discover_rf2_files(str(snapshot_root))
+            relationship_path = discover_rf2_relationship_file(str(snapshot_root))
+
+        self.assertEqual(Path(description_path).name, "sct2_Description_Snapshot-en_TEST.txt")
+        self.assertEqual(Path(concept_path).name, "sct2_Concept_Snapshot-en_TEST.txt")
+        self.assertEqual(Path(language_path).name, expected_language.name)
+        self.assertEqual(Path(relationship_path).name, "sct2_Relationship_Snapshot-en_TEST.txt")
+
     def test_suggest_from_snomed_broader_uses_immediate_parent(self):
         candidate_matches = [
             {

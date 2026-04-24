@@ -12,6 +12,8 @@ from collections import Counter, defaultdict
 from difflib import SequenceMatcher
 from pathlib import Path
 
+from _light_stemming import light_stem_token
+
 from _cache_utils import load_or_build_gzip_pickle
 from _paths import default_mrrel_path, default_snomed_snapshot_root, repo_path
 
@@ -214,13 +216,7 @@ def normalize_text(text):
 def stem_token(token):
     if token in ROMAN_TOKENS or token.isdigit():
         return token
-    if token.endswith("ies") and len(token) > 4:
-        return token[:-3] + "y"
-    if token.endswith("es") and len(token) > 4:
-        return token[:-2]
-    if token.endswith("s") and len(token) > 3 and not token.endswith("ss"):
-        return token[:-1]
-    return token
+    return light_stem_token(token)
 
 
 def tokenize(text):
@@ -250,45 +246,120 @@ def strip_semantic_tag(term):
     return term
 
 
+def rf2_search_roots(snapshot_root):
+    if not snapshot_root:
+        return []
+    base_path = Path(snapshot_root).expanduser()
+    candidates = []
+    seen = set()
+
+    def add(path):
+        normalized = Path(path).expanduser()
+        if normalized in seen or not normalized.exists():
+            return
+        seen.add(normalized)
+        candidates.append(normalized)
+
+    add(base_path)
+    if base_path.name in {"Snapshot", "Full"}:
+        add(base_path.parent)
+        add(base_path.parent / "Snapshot")
+        add(base_path.parent / "Full")
+    else:
+        add(base_path / "Snapshot")
+        add(base_path / "Full")
+    return candidates
+
+
+def rf2_release_rank(name):
+    lowered = name.lower()
+    if "_snapshot" in lowered:
+        return 0
+    if "_full" in lowered:
+        return 1
+    return 2
+
+
+def discover_rf2_file(directory, prefixes, contains=(), skip_prefixes=()):
+    if not os.path.isdir(directory):
+        return ""
+
+    matches = []
+    for name in os.listdir(directory):
+        if not name.endswith(".txt"):
+            continue
+        if prefixes and not any(name.startswith(prefix) for prefix in prefixes):
+            continue
+        if skip_prefixes and any(name.startswith(prefix) for prefix in skip_prefixes):
+            continue
+        lowered = name.lower()
+        if contains and not all(token.lower() in lowered for token in contains):
+            continue
+        matches.append(name)
+    if not matches:
+        return ""
+    matches.sort(key=lambda name: (rf2_release_rank(name), name))
+    return os.path.join(directory, matches[0])
+
+
 def discover_rf2_files(snapshot_root):
-    terminology_dir = os.path.join(snapshot_root, "Terminology")
-    language_dir = os.path.join(snapshot_root, "Refset", "Language")
     description_path = ""
     concept_path = ""
     language_path = ""
+    searched_roots = rf2_search_roots(snapshot_root)
 
-    for name in os.listdir(terminology_dir):
-        if name.startswith("sct2_Description_Snapshot") and name.endswith(".txt"):
-            description_path = os.path.join(terminology_dir, name)
-        elif name.startswith("sct2_Concept_Snapshot") and name.endswith(".txt"):
-            concept_path = os.path.join(terminology_dir, name)
+    for root in searched_roots:
+        terminology_dir = root / "Terminology"
+        description_path = description_path or discover_rf2_file(
+            terminology_dir,
+            prefixes=("sct2_Description_",),
+        )
+        concept_path = concept_path or discover_rf2_file(
+            terminology_dir,
+            prefixes=("sct2_Concept_",),
+        )
+        if description_path and concept_path:
+            break
 
-    if os.path.isdir(language_dir):
-        for name in os.listdir(language_dir):
-            if "LanguageSnapshot" in name and name.endswith(".txt"):
-                language_path = os.path.join(language_dir, name)
-                break
+    for root in searched_roots:
+        language_dir = root / "Refset" / "Language"
+        language_path = discover_rf2_file(
+            language_dir,
+            prefixes=(),
+            contains=("language",),
+        )
+        if language_path:
+            break
 
     if not description_path or not concept_path:
-        raise SystemExit(f"Could not find RF2 Description/Concept Snapshot files under: {snapshot_root}")
+        searched = ", ".join(str(path) for path in searched_roots) or str(snapshot_root)
+        raise SystemExit(f"Could not find RF2 Description/Concept files under: {searched}")
     return description_path, concept_path, language_path
 
 
 def discover_rf2_relationship_file(snapshot_root):
-    terminology_dir = os.path.join(snapshot_root, "Terminology")
     relationship_path = ""
+    searched_roots = rf2_search_roots(snapshot_root)
 
-    for name in os.listdir(terminology_dir):
-        if name.startswith("sct2_Relationship_Snapshot") and name.endswith(".txt"):
-            relationship_path = os.path.join(terminology_dir, name)
+    for root in searched_roots:
+        terminology_dir = root / "Terminology"
+        relationship_path = discover_rf2_file(
+            terminology_dir,
+            prefixes=("sct2_Relationship_",),
+            skip_prefixes=("sct2_sRefset_OWLExpression",),
+        )
+        if relationship_path:
             break
-        if name.startswith("sct2_sRefset_OWLExpressionSnapshot"):
-            continue
-        if name.startswith("sct2_StatedRelationship_Snapshot") and name.endswith(".txt") and not relationship_path:
-            relationship_path = os.path.join(terminology_dir, name)
+        relationship_path = discover_rf2_file(
+            terminology_dir,
+            prefixes=("sct2_StatedRelationship_",),
+        )
+        if relationship_path:
+            break
 
     if not relationship_path:
-        raise SystemExit(f"Could not find RF2 Relationship Snapshot file under: {snapshot_root}")
+        searched = ", ".join(str(path) for path in searched_roots) or str(snapshot_root)
+        raise SystemExit(f"Could not find RF2 Relationship file under: {searched}")
     return relationship_path
 
 
@@ -470,7 +541,13 @@ def candidate_cache_dependencies(snapshot_root, concept_path, synonym_path, mrco
         raise SystemExit("SNOMED RF2 Snapshot root is required; no OHDSI fallback is allowed.")
     description_path, rf2_concept_path, language_path = discover_rf2_files(snapshot_root)
     relationship_path = discover_rf2_relationship_file(snapshot_root)
-    deps = [description_path, rf2_concept_path, relationship_path]
+    deps = [
+        description_path,
+        rf2_concept_path,
+        relationship_path,
+        Path(__file__).resolve(),
+        repo_path("scripts", "_light_stemming.py"),
+    ]
     if language_path:
         deps.append(language_path)
     if mrconso_path:

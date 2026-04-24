@@ -1,1 +1,0 @@
-../../../scripts/build_fresh_offsides_glp1_report.py

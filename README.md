@@ -1,43 +1,36 @@
-# GLP-1 Evidence Pipelines
+# GLP-1 Report Pipelines
 
-This repo is now surfaced around the two workflows that matter most here:
+This repo is surfaced around the two workflows that matter here:
 
-- [`pipelines/glp1_onsides`](/Users/andersondm2/faers/pipelines/glp1_onsides): GLP-1 OnSIDES label-evidence pipeline
-- [`pipelines/glp1_offsides`](/Users/andersondm2/faers/pipelines/glp1_offsides): GLP-1 OFFSIDES reporting-signal pipeline
-- [`pipelines/glp1_faers`](/Users/andersondm2/faers/pipelines/glp1_faers): canonical GLP-1 FAERS mapping/report pipeline
+- [`pipelines/glp1_faers`](/Users/andersondm2/faers/pipelines/glp1_faers): GLP-1 FAERS compare pipeline
+- [`pipelines/glp1_dailymed`](/Users/andersondm2/faers/pipelines/glp1_dailymed): GLP-1 DailyMed label-concepts pipeline
 
-Everything else is still available, but older outputs have been moved under [`outputs/archive`](/Users/andersondm2/faers/outputs/archive) so the active pipeline files stay front-and-center.
+Other historical or supporting workflows still exist in the repo, but these two pipelines own the report outputs most likely to be inspected.
 
 ## Start Here
 
-If you want the current GLP-1 OnSIDES workflow:
+If you want the FAERS compare workflow:
 
-- use [`pipelines/glp1_onsides/README.md`](/Users/andersondm2/faers/pipelines/glp1_onsides/README.md)
-- main runner: [`scripts/build_fresh_onsides_glp1_report.py`](/Users/andersondm2/faers/scripts/build_fresh_onsides_glp1_report.py)
-- third-party QA: [`scripts/build_openfda_label_qa.py`](/Users/andersondm2/faers/scripts/build_openfda_label_qa.py)
-- key report: [`outputs/reports/dailymed_GLP-1_reactions.html`](/Users/andersondm2/faers/outputs/reports/dailymed_GLP-1_reactions.html)
+- use [`pipelines/glp1_faers/README.md`](/Users/andersondm2/faers/pipelines/glp1_faers/README.md)
+- main build target: [`Makefile`](/Users/andersondm2/faers/Makefile:21)
+- key report: [`outputs/reports/faers_glp1_report.html`](/Users/andersondm2/faers/outputs/reports/faers_glp1_report.html)
 
-If you want the current GLP-1 OFFSIDES workflow:
+If you want the DailyMed label workflow:
 
-- use [`pipelines/glp1_offsides/README.md`](/Users/andersondm2/faers/pipelines/glp1_offsides/README.md)
-- main runner: [`scripts/build_fresh_offsides_glp1_report.py`](/Users/andersondm2/faers/scripts/build_fresh_offsides_glp1_report.py)
-- key report: [`outputs/reports/offsides.html`](/Users/andersondm2/faers/outputs/reports/offsides.html)
+- use [`pipelines/glp1_dailymed/README.md`](/Users/andersondm2/faers/pipelines/glp1_dailymed/README.md)
+- main runner: [`scripts/build_dailymed_label_concepts_cache.py`](/Users/andersondm2/faers/scripts/build_dailymed_label_concepts_cache.py)
+- key report: [`outputs/reports/drug_label_glp-1_reactions_indications.html`](/Users/andersondm2/faers/outputs/reports/drug_label_glp-1_reactions_indications.html)
 
 ## Active Files
 
-The repo surface now keeps these active artifacts in place:
+The repo surface now keeps these report artifacts front-and-center:
 
-- [`outputs/reports/dailymed_GLP-1_reactions.html`](/Users/andersondm2/faers/outputs/reports/dailymed_GLP-1_reactions.html)
-- [`outputs/reports/dailymed_openfda_label_qa.html`](/Users/andersondm2/faers/outputs/reports/dailymed_openfda_label_qa.html)
-- [`outputs/reports/offsides.html`](/Users/andersondm2/faers/outputs/reports/offsides.html)
-- [`outputs/reports/glp1_target_nsides.html`](/Users/andersondm2/faers/outputs/reports/glp1_target_nsides.html)
-- [`outputs/reports/glp1_target_faers.html`](/Users/andersondm2/faers/outputs/reports/glp1_target_faers.html)
-- [`outputs/tables/onsides_drug_effect_pairs.csv`](/Users/andersondm2/faers/outputs/tables/onsides_drug_effect_pairs.csv)
-- [`outputs/tables/onsides_drug_effect_pairs_snomed.csv`](/Users/andersondm2/faers/outputs/tables/onsides_drug_effect_pairs_snomed.csv)
-- [`outputs/tables/offsides_drug_effect_pairs.csv`](/Users/andersondm2/faers/outputs/tables/offsides_drug_effect_pairs.csv)
-- [`outputs/tables/offsides_drug_effect_pairs_snomed.csv`](/Users/andersondm2/faers/outputs/tables/offsides_drug_effect_pairs_snomed.csv)
-- [`outputs/tables/glp1_target_nsides.csv`](/Users/andersondm2/faers/outputs/tables/glp1_target_nsides.csv)
-- [`outputs/tables/glp1_target_faers.csv`](/Users/andersondm2/faers/outputs/tables/glp1_target_faers.csv)
+- [`outputs/reports/faers_glp1_report.html`](/Users/andersondm2/faers/outputs/reports/faers_glp1_report.html)
+- [`outputs/reports/faers_glp1_report_mdr_parent.html`](/Users/andersondm2/faers/outputs/reports/faers_glp1_report_mdr_parent.html)
+- [`outputs/reports/drug_label_glp-1_reactions_indications.html`](/Users/andersondm2/faers/outputs/reports/drug_label_glp-1_reactions_indications.html)
+- [`outputs/reviews/drug_label_glp-1_reactions_indications.csv`](/Users/andersondm2/faers/outputs/reviews/drug_label_glp-1_reactions_indications.csv)
+- [`outputs/tables/faers_glp1_report_mapped.csv`](/Users/andersondm2/faers/outputs/tables/faers_glp1_report_mapped.csv)
+- [`outputs/tables/faers_glp1_report_mapped_derivative.csv`](/Users/andersondm2/faers/outputs/tables/faers_glp1_report_mapped_derivative.csv)
 - [`data/reference/glp1_target_drugs.csv`](/Users/andersondm2/faers/data/reference/glp1_target_drugs.csv)
 
 ## Pipeline Layout
@@ -45,9 +38,8 @@ The repo surface now keeps these active artifacts in place:
 Pipeline-first navigation lives under:
 
 - [`pipelines/README.md`](/Users/andersondm2/faers/pipelines/README.md)
-- [`pipelines/glp1_onsides`](/Users/andersondm2/faers/pipelines/glp1_onsides)
-- [`pipelines/glp1_offsides`](/Users/andersondm2/faers/pipelines/glp1_offsides)
 - [`pipelines/glp1_faers`](/Users/andersondm2/faers/pipelines/glp1_faers)
+- [`pipelines/glp1_dailymed`](/Users/andersondm2/faers/pipelines/glp1_dailymed)
 
 Each pipeline folder groups:
 
@@ -55,20 +47,9 @@ Each pipeline folder groups:
 - `scripts/`: entry points and core build steps
 - `outputs/`: current artifacts for inspection
 
-## Canonical GLP-1 FAERS Commands
-
-Use the checked-in `Makefile` targets for the canonical GLP-1 FAERS report path:
-
-- `make glp1-map-full`
-- `make glp1-report`
-- `make glp1-validate`
-- `make glp1-refresh`
-
-These targets rebuild to temporary files first, validate row counts and required sections, then promote the outputs into place.
-
 ## Notes
 
 - The current GLP-1 drug reference is [`glp1_target_drugs.csv`](/Users/andersondm2/faers/data/reference/glp1_target_drugs.csv).
-- The fresh OnSIDES GLP-1 path is wired through the local [`onsides/`](/Users/andersondm2/faers/onsides) US DailyMed rerun workflow.
-- The openFDA cross-check script builds section-presence QA artifacts under [`outputs/reviews/dailymed_openfda_label_qa.csv`](/Users/andersondm2/faers/outputs/reviews/dailymed_openfda_label_qa.csv) and [`outputs/reports/dailymed_openfda_label_qa.html`](/Users/andersondm2/faers/outputs/reports/dailymed_openfda_label_qa.html).
-- Older mixed workflow outputs were intentionally moved to [`outputs/archive`](/Users/andersondm2/faers/outputs/archive) to reduce clutter.
+- The FAERS compare report is intended to summarize FAERS-derived reactions.
+- The DailyMed report is intended to summarize label-derived indications and adverse reactions.
+- Older or supporting workflows have been moved under [`pipelines/archive`](/Users/andersondm2/faers/pipelines/archive).

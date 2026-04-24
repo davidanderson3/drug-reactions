@@ -689,6 +689,17 @@ def extract_boxed_warning_terms(row):
     return terms
 
 
+def normalized_full_label_section_number(row):
+    section_number = ((row.get("section_number") or "").strip().split(".", 1)[0])
+    if section_number:
+        return section_number
+    title = normalize_space(row.get("subsection_title") or row.get("section_title"))
+    text = normalize_space(row.get("section_text"))
+    if re.search(r"boxed warning|warning:", f"{title} {text}", flags=re.IGNORECASE):
+        return "1"
+    return ""
+
+
 def extract_contraindication_terms(row):
     text = normalize_space(row.get("section_text"))
     if not text:
@@ -1239,7 +1250,7 @@ def append_section_specific_extracted_rows(
     source_row,
     snomed_resolver,
 ):
-    section_number = ((source_row.get("section_number") or "").strip().split(".", 1)[0])
+    section_number = normalized_full_label_section_number(source_row)
     if section_number != "5":
         return
 
@@ -1856,7 +1867,7 @@ def build_snomed_name_lookup(snomed_by_cui, concept_metadata_by_code, allowed_sn
 
 
 def section_match_text(row):
-    section_number = ((row.get("section_number") or "").strip().split(".", 1)[0])
+    section_number = normalized_full_label_section_number(row)
     title = normalize_heading_term(row.get("subsection_title") or row.get("section_title"))
     section_text = strip_label_artifacts(row.get("section_text") or "")
     if section_number in {"6", "10"}:
@@ -2765,7 +2776,7 @@ def build_full_label_concept_rows(
         if not ingredient_id or not set_id or should_exclude_set_id(set_id):
             continue
         reference_entry = reference_products.get((ingredient_id, set_id), {})
-        section_number = ((row.get("section_number") or "").strip().split(".", 1)[0])
+        section_number = normalized_full_label_section_number(row)
         if not section_number:
             continue
         if section_number == "1" and not re.search(
@@ -3110,9 +3121,9 @@ def run_downstream_refresh(args):
             "--out",
             str(DEFAULT_FILTERED_REPORT_PATH),
             "--title",
-            "GLP-1 DailyMed Indications and Reactions",
+            "GLP-1 DailyMed Indications, Reactions, and Boxed Warnings",
             "--include-concept-types",
-            "indication,adverse_reaction",
+            "indication,adverse_reaction,boxed_warning",
         ],
         [DEFAULT_FILTERED_REPORT_PATH],
         [

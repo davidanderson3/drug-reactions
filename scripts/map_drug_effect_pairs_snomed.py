@@ -4,12 +4,17 @@ import csv
 import gzip
 import math
 import pickle
+import re
+from collections import Counter, defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 from _cache_utils import load_or_build_gzip_pickle
+from _light_stemming import light_stem_token
 from _local_umls_search import (
     DEFAULT_LOCAL_UMLS_SEARCH_LIMIT,
     DEFAULT_LOCAL_UMLS_SEARCH_URL,
+    candidate_name_matches_term,
     local_umls_top_snomed_candidates,
 )
 from _paths import default_mrconso_path, default_mrrel_path, default_snomed_snapshot_root, repo_path
@@ -58,6 +63,7 @@ from suggest_unmapped_snomed import (
     build_concepts_by_code,
     candidate_cache_dependencies,
     collect_term_candidates,
+    configure_csv_limits,
     load_meddra_parent_index_cached,
     load_snomed_parent_index_cached,
     load_snomed_candidates_cached,
@@ -107,205 +113,50 @@ DEFAULT_PUBMEDBERT_THRESHOLD = 0.85
 DEFAULT_SNOMED_BROADER_MIN_SCORE = 0.60
 DEFAULT_SNOMED_BROADER_CANDIDATE_LIMIT = 16
 TEXT_LOOKUP_CACHE_VERSION = 3
+LOCAL_UMLS_QUERY_SYNONYM_MIN_TOKEN_LENGTH = 7
+LOCAL_UMLS_QUERY_SYNONYM_MIN_REPLACEMENT_LENGTH = 4
+LOCAL_UMLS_QUERY_SYNONYM_UMLS_MAX_PER_TOKEN = 3
+LOCAL_UMLS_QUERY_SYNONYM_GENERAL_MAX_PER_TOKEN = 2
+LOCAL_UMLS_QUERY_MAX_VARIANTS = 16
 LOCAL_UMLS_ALLOWED_SNOMED_CLASSES = {
     "Clinical Finding",
     "Disorder",
     "Procedure",
 }
-MANUAL_MDR_PARENT_FALLBACKS = {
-    "10074904": {
-        "parent_code": "10057362",
-        "parent_term": "Underdose",
-    },
-    "10073954": {
-        "parent_code": "10057362",
-        "parent_term": "Underdose",
-    },
-    "10073085": {
-        "parent_code": "10057362",
-        "parent_term": "Underdose",
-    },
-    "10084406": {
-        "parent_code": "10057362",
-        "parent_term": "Underdose",
-    },
-    "10066083": {
-        "parent_code": "10022095",
-        "parent_term": "Injection site reaction",
-    },
+BRITISH_TO_AMERICAN_QUERY_REPLACEMENTS = (
+    (r"\bhaemoglobin\b", "hemoglobin"),
+    (r"\bhaematocrit\b", "hematocrit"),
+    (r"\boedema\b", "edema"),
+    (r"\bfoetal\b", "fetal"),
+    (r"\bpaediatric\b", "pediatric"),
+    (r"\banaemia\b", "anemia"),
+    (r"\btumour\b", "tumor"),
+    (r"\boesophageal\b", "esophageal"),
+    (r"\bdiarrhoea\b", "diarrhea"),
+)
+GENERAL_THESAURUS_QUERY_SYNONYMS = {
+    "abnormal": ("irregular", "atypical"),
+    "coldness": ("cold", "chill"),
+    "discomfort": ("pain", "unease"),
+    "disturbance": ("disorder", "problem"),
+    "fluctuation": ("variation", "instability"),
+    "impairment": ("disorder", "loss"),
+    "independence": ("autonomy",),
+    "interrupted": ("stopped", "disrupted"),
+    "sensitive": ("sensitivity", "reactive"),
+    "sensitivity": ("sensitive", "reactivity"),
+    "streaking": ("streak",),
+    "storage": ("preservation",),
+    "therapeutic": ("treatment",),
+    "warmth": ("heat", "warming"),
+    "wasting": ("atrophy",),
 }
-MANUAL_MDR_PARENT_FALLBACKS_BY_TERM = {
-    "accidental underdose": {
-        "parent_code": "10057362",
-        "parent_term": "Underdose",
-    },
-    "intentional underdose": {
-        "parent_code": "10057362",
-        "parent_term": "Underdose",
-    },
-    "prescribed underdose": {
-        "parent_code": "10057362",
-        "parent_term": "Underdose",
-    },
-    "product dose omission issue": {
-        "parent_code": "10057362",
-        "parent_term": "Underdose",
-    },
-    "injection site injury": {
-        "parent_code": "10022095",
-        "parent_term": "Injection site reaction",
-    },
-}
-MANUAL_DIRECT_MEDDRA_MAP_ALIASES = {
-    "10005186": {
-        "code": "10049062",
-        "term": "Blindness impairment level not further specified",
-    },
-    "10012587": {
-        "code": "10056871",
-        "term": "Device failure",
-    },
-    "10069803": {
-        "code": "10077107",
-        "term": "Complication associated with device",
-    },
-    "10074425": {
-        "code": "10056871",
-        "term": "Device failure",
-    },
-    "10074903": {
-        "code": "10065679",
-        "term": "Intentional drug misuse",
-    },
-    "10077040": {
-        "code": "10076573",
-        "term": "Wrong technique in product usage process",
-    },
-    "10077812": {
-        "code": "10077107",
-        "term": "Complication associated with device",
-    },
-    "10078504": {
-        "code": "10074899",
-        "term": "Contraindicated drug administered",
-    },
-    "10079221": {
-        "code": "10064294",
-        "term": "Drug dose omission",
-    },
-    "10080359": {
-        "code": "10064354",
-        "term": "Drug dispensing error",
-    },
-    "10081572": {
-        "code": "10021597",
-        "term": "Inappropriate schedule of drug administration",
-    },
-    "10081576": {
-        "code": "10064295",
-        "term": "Drug administration error",
-    },
-    "10083638": {
-        "code": "10056871",
-        "term": "Device failure",
-    },
-    "10076476": {
-        "code": "10053746",
-        "term": "Drug use for unapproved indication",
-    },
-    "10063829": {
-        "code": "10056871",
-        "term": "Device failure",
-    },
-    "10068945": {
-        "code": "10056871",
-        "term": "Device failure",
-    },
-}
-MANUAL_DIRECT_MEDDRA_MAP_ALIASES_BY_TERM = {
-    "blindness unilateral": {
-        "code": "10049062",
-        "term": "Blindness impairment level not further specified",
-    },
-    "device leakage": {
-        "code": "10056871",
-        "term": "Device failure",
-    },
-    "device defective": {
-        "code": "10056871",
-        "term": "Device failure",
-    },
-    "device mechanical issue": {
-        "code": "10056871",
-        "term": "Device failure",
-    },
-    "device use issue": {
-        "code": "10077107",
-        "term": "Complication associated with device",
-    },
-    "contraindicated product administered": {
-        "code": "10074899",
-        "term": "Contraindicated drug administered",
-    },
-    "injury associated with device": {
-        "code": "10077107",
-        "term": "Complication associated with device",
-    },
-    "device malfunction": {
-        "code": "10056871",
-        "term": "Device failure",
-    },
-    "inappropriate schedule of product administration": {
-        "code": "10021597",
-        "term": "Inappropriate schedule of drug administration",
-    },
-    "incorrect dose administered by device": {
-        "code": "10056871",
-        "term": "Device failure",
-    },
-    "intentional dose omission": {
-        "code": "10064294",
-        "term": "Drug dose omission",
-    },
-    "intentional product misuse": {
-        "code": "10065679",
-        "term": "Intentional drug misuse",
-    },
-    "product administration error": {
-        "code": "10064295",
-        "term": "Drug administration error",
-    },
-    "product dispensing error": {
-        "code": "10064354",
-        "term": "Drug dispensing error",
-    },
-    "product use in unapproved indication": {
-        "code": "10053746",
-        "term": "Drug use for unapproved indication",
-    },
-    "wrong technique in device usage process": {
-        "code": "10076573",
-        "term": "Wrong technique in product usage process",
-    },
-}
-MANUAL_PREFERRED_SNOMED_OVERRIDES = {
-    "10049238": "248135001",
-    "10061225": "417163006",
-    "10023644": "193982009",
-    "10015535": "85949006",
-    "10041101": "281255004",
-    "10062062": "281254000",
-    "10051301": "267044007",
-}
-MANUAL_PREFERRED_SNOMED_OVERRIDES_BY_TERM = {
-    "food aversion": "248135001",
-    "limb injury": "417163006",
-    "lacrimation increased": "193982009",
-    "euphoric mood": "85949006",
-    "small intestinal obstruction": "281255004",
-    "large intestinal obstruction": "281254000",
-    "exercise tolerance decreased": "267044007",
-}
+MANUAL_MDR_PARENT_FALLBACKS = {}
+MANUAL_MDR_PARENT_FALLBACKS_BY_TERM = {}
+MANUAL_DIRECT_MEDDRA_MAP_ALIASES = {}
+MANUAL_DIRECT_MEDDRA_MAP_ALIASES_BY_TERM = {}
+MANUAL_PREFERRED_SNOMED_OVERRIDES = {}
+MANUAL_PREFERRED_SNOMED_OVERRIDES_BY_TERM = {}
 def mapping_quality_rating_from_score(score_value):
     text = str(score_value or "").strip()
     if not text:
@@ -752,6 +603,210 @@ def load_text_lookup_indexes_cached(
     )
 
 
+def default_local_umls_query_synonym_cache_path():
+    return repo_path("outputs", "cache", "umls_long_word_query_synonyms.pkl.gz")
+
+
+def normalized_query_variant_token(token):
+    return re.sub(r"^[^a-z0-9]+|[^a-z0-9]+$", "", (token or "").lower())
+
+
+def query_synonym_surface_token(token, min_length=LOCAL_UMLS_QUERY_SYNONYM_MIN_TOKEN_LENGTH):
+    normalized = re.sub(r"[^a-z0-9]+", "", (token or "").lower())
+    if len(normalized) < int(min_length or 0):
+        return ""
+    return normalized
+
+
+def query_synonym_token_key(token):
+    normalized = normalized_query_variant_token(token)
+    if not normalized:
+        return ""
+    return light_stem_token(normalized)
+
+
+@lru_cache(maxsize=8)
+def load_umls_long_word_query_synonyms(mrconso_path):
+    mrconso = Path(mrconso_path).expanduser() if mrconso_path else None
+    if mrconso is None or not mrconso.exists():
+        return {}
+    cache_path = default_local_umls_query_synonym_cache_path()
+
+    def build():
+        configure_csv_limits()
+        by_cui = defaultdict(set)
+        with mrconso.open("r", encoding="latin-1", errors="replace", newline="") as handle:
+            reader = csv.reader(handle, delimiter="|")
+            for row in reader:
+                if len(row) < 17:
+                    continue
+                if row[1] != "ENG":
+                    continue
+                if row[16] and row[16] != "N":
+                    continue
+                cui = (row[0] or "").strip()
+                term = query_synonym_surface_token(
+                    row[14] or "",
+                    min_length=LOCAL_UMLS_QUERY_SYNONYM_MIN_REPLACEMENT_LENGTH,
+                )
+                if not cui or not term:
+                    continue
+                by_cui[cui].add(term)
+
+        synonym_counts = defaultdict(Counter)
+        for terms in by_cui.values():
+            if len(terms) < 2:
+                continue
+            for source in terms:
+                if not query_synonym_surface_token(source):
+                    continue
+                source_key = query_synonym_token_key(source)
+                if not source_key:
+                    continue
+                for target in terms:
+                    if target == source:
+                        continue
+                    synonym_counts[source_key][target] += 1
+
+        return {
+            "synonyms": {
+                key: [
+                    token
+                    for token, _count in sorted(
+                        counts.items(),
+                        key=lambda item: (-item[1], abs(len(item[0]) - len(key)), item[0]),
+                    )[:LOCAL_UMLS_QUERY_SYNONYM_UMLS_MAX_PER_TOKEN]
+                ]
+                for key, counts in synonym_counts.items()
+            }
+        }
+
+    try:
+        payload = load_or_build_gzip_pickle(
+            cache_path,
+            [str(mrconso), str(Path(__file__).resolve()), repo_path("scripts", "_light_stemming.py")],
+            build,
+        )
+    except OSError:
+        return {}
+    synonyms = payload.get("synonyms") if isinstance(payload, dict) else None
+    return synonyms if isinstance(synonyms, dict) else {}
+
+
+def general_thesaurus_query_synonyms_for_token(token):
+    key = query_synonym_token_key(token)
+    if not key:
+        return []
+    candidates = []
+    seen = set()
+    for source_key in (normalized_query_variant_token(token), key):
+        for synonym in GENERAL_THESAURUS_QUERY_SYNONYMS.get(source_key, ()):
+            surface = query_synonym_surface_token(
+                synonym,
+                min_length=LOCAL_UMLS_QUERY_SYNONYM_MIN_REPLACEMENT_LENGTH,
+            )
+            if not surface or surface in seen:
+                continue
+            seen.add(surface)
+            candidates.append(surface)
+            if len(candidates) >= LOCAL_UMLS_QUERY_SYNONYM_GENERAL_MAX_PER_TOKEN:
+                return candidates
+    return candidates
+
+
+def replace_query_term_token(parts, index, replacement):
+    updated = list(parts)
+    original = updated[index]
+    if original.isupper():
+        replacement = replacement.upper()
+    elif original[:1].isupper():
+        replacement = replacement.capitalize()
+    updated[index] = replacement
+    return " ".join(updated)
+
+
+def american_spelling_query_term(term):
+    updated = " ".join((term or "").split())
+    if not updated:
+        return ""
+    for pattern, replacement in BRITISH_TO_AMERICAN_QUERY_REPLACEMENTS:
+        updated = re.sub(pattern, replacement, updated, flags=re.IGNORECASE)
+    return updated
+
+
+def long_word_synonym_query_terms(effect_name, mrconso_path=""):
+    normalized = " ".join((effect_name or "").split())
+    if not normalized:
+        return []
+    parts = normalized.split()
+    umls_synonyms = load_umls_long_word_query_synonyms(mrconso_path)
+    variants = []
+    seen = set()
+
+    def add(term):
+        term = " ".join((term or "").split())
+        if not term:
+            return
+        key = term.lower()
+        if key in seen or key == normalized.lower():
+            return
+        seen.add(key)
+        variants.append(term)
+
+    for index, part in enumerate(parts):
+        surface = query_synonym_surface_token(part)
+        if not surface:
+            continue
+        lookup_key = query_synonym_token_key(surface)
+        if not lookup_key:
+            continue
+        for synonym in umls_synonyms.get(lookup_key, ()):
+            add(replace_query_term_token(parts, index, synonym))
+        for synonym in general_thesaurus_query_synonyms_for_token(surface):
+            add(replace_query_term_token(parts, index, synonym))
+            if len(parts) == 2 and index == 0 and synonym.endswith(("ity", "ness", "tion", "sion", "ment")):
+                add(f"{parts[1]} {synonym}")
+        if len(variants) >= LOCAL_UMLS_QUERY_MAX_VARIANTS:
+            break
+    return variants[:LOCAL_UMLS_QUERY_MAX_VARIANTS]
+
+
+def local_umls_query_terms(effect_name, mrconso_path=""):
+    terms = []
+    seen = set()
+
+    def add(term):
+        term = " ".join((term or "").split())
+        if not term:
+            return
+        key = term.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        terms.append(term)
+
+    def add_with_two_word_queries(term):
+        add(term)
+        parts = term.split()
+        if len(parts) < 3:
+            return
+        for index in range(len(parts) - 1):
+            add(" ".join(parts[index : index + 2]))
+
+    add_with_two_word_queries(effect_name)
+    spelling_variant = american_spelling_query_term(effect_name)
+    if spelling_variant and spelling_variant.lower() != effect_name.lower():
+        add_with_two_word_queries(spelling_variant)
+    for variant in lookup_variant_terms(effect_name):
+        add_with_two_word_queries(variant)
+        spelling_variant = american_spelling_query_term(variant)
+        if spelling_variant and spelling_variant.lower() != variant.lower():
+            add_with_two_word_queries(spelling_variant)
+    for variant in long_word_synonym_query_terms(effect_name, mrconso_path):
+        add(variant)
+    return terms[: max(1, LOCAL_UMLS_QUERY_MAX_VARIANTS)]
+
+
 def lookup_variant_terms(effect_name):
     lower = effect_name.lower().strip()
     variants = set()
@@ -789,86 +844,82 @@ def collect_codes_for_term(
     token_set_term_to_cuis,
     snomed_by_cui,
 ):
-    string_codes = {
-        code
-        for code in snomed_string_codes.get(norm_effect_name, set())
-        if code in known_snomed_codes
-    }
-    cui_codes = set()
-    for cui in term_to_cuis.get(norm_effect_name, set()):
-        for snomed_entry in snomed_by_cui.get(cui, []):
-            code = snomed_entry.get("code")
-            if code and code in known_snomed_codes:
-                cui_codes.add(code)
-
-    if not string_codes and lexical_effect_name:
+    def lookup_codes(candidate_norm, candidate_lexical, candidate_token_set):
         string_codes = {
             code
-            for code in lexical_snomed_string_codes.get(lexical_effect_name, set())
+            for code in snomed_string_codes.get(candidate_norm, set())
             if code in known_snomed_codes
         }
-    if not cui_codes and lexical_effect_name:
-        for cui in lexical_term_to_cuis.get(lexical_effect_name, set()):
+        cui_codes = set()
+        for cui in term_to_cuis.get(candidate_norm, set()):
             for snomed_entry in snomed_by_cui.get(cui, []):
                 code = snomed_entry.get("code")
                 if code and code in known_snomed_codes:
                     cui_codes.add(code)
 
-    if not string_codes and token_set_effect_name:
-        string_codes = {
-            code
-            for code in token_set_snomed_string_codes.get(token_set_effect_name, set())
-            if code in known_snomed_codes
-        }
-    if not cui_codes and token_set_effect_name:
-        for cui in token_set_term_to_cuis.get(token_set_effect_name, set()):
-            for snomed_entry in snomed_by_cui.get(cui, []):
-                code = snomed_entry.get("code")
-                if code and code in known_snomed_codes:
-                    cui_codes.add(code)
-
-    if not string_codes and not cui_codes:
-        for variant in lookup_variant_terms(effect_name):
-            variant_norm = norm_text(variant)
-            variant_lexical = lexical_lookup_key(variant)
-            variant_token_set = lexical_token_set_key(variant)
-            variant_string_codes = {
+        if not string_codes and candidate_lexical:
+            string_codes = {
                 code
-                for code in snomed_string_codes.get(variant_norm, set())
+                for code in lexical_snomed_string_codes.get(candidate_lexical, set())
                 if code in known_snomed_codes
             }
-            variant_cui_codes = set()
-            for cui in term_to_cuis.get(variant_norm, set()):
+        if not cui_codes and candidate_lexical:
+            for cui in lexical_term_to_cuis.get(candidate_lexical, set()):
                 for snomed_entry in snomed_by_cui.get(cui, []):
                     code = snomed_entry.get("code")
                     if code and code in known_snomed_codes:
-                        variant_cui_codes.add(code)
-            if not variant_string_codes and variant_lexical:
-                variant_string_codes = {
-                    code
-                    for code in lexical_snomed_string_codes.get(variant_lexical, set())
-                    if code in known_snomed_codes
-                }
-            if not variant_cui_codes and variant_lexical:
-                for cui in lexical_term_to_cuis.get(variant_lexical, set()):
-                    for snomed_entry in snomed_by_cui.get(cui, []):
-                        code = snomed_entry.get("code")
-                        if code and code in known_snomed_codes:
-                            variant_cui_codes.add(code)
-            if not variant_string_codes and variant_token_set:
-                variant_string_codes = {
-                    code
-                    for code in token_set_snomed_string_codes.get(variant_token_set, set())
-                    if code in known_snomed_codes
-                }
-            if not variant_cui_codes and variant_token_set:
-                for cui in token_set_term_to_cuis.get(variant_token_set, set()):
-                    for snomed_entry in snomed_by_cui.get(cui, []):
-                        code = snomed_entry.get("code")
-                        if code and code in known_snomed_codes:
-                            variant_cui_codes.add(code)
-            if variant_string_codes or variant_cui_codes:
-                return variant_string_codes, variant_cui_codes
+                        cui_codes.add(code)
+
+        if not string_codes and candidate_token_set:
+            string_codes = {
+                code
+                for code in token_set_snomed_string_codes.get(candidate_token_set, set())
+                if code in known_snomed_codes
+            }
+        if not cui_codes and candidate_token_set:
+            for cui in token_set_term_to_cuis.get(candidate_token_set, set()):
+                for snomed_entry in snomed_by_cui.get(cui, []):
+                    code = snomed_entry.get("code")
+                    if code and code in known_snomed_codes:
+                        cui_codes.add(code)
+
+        return string_codes, cui_codes
+
+    string_codes, cui_codes = lookup_codes(
+        norm_effect_name,
+        lexical_effect_name,
+        token_set_effect_name,
+    )
+    if string_codes or cui_codes:
+        return string_codes, cui_codes
+
+    alternate_terms = []
+    seen_terms = {norm_effect_name}
+
+    def add_alternate(term):
+        normalized = norm_text(term)
+        if not normalized or normalized in seen_terms:
+            return
+        seen_terms.add(normalized)
+        alternate_terms.append(term)
+
+    spelling_variant = american_spelling_query_term(effect_name)
+    if spelling_variant and norm_text(spelling_variant) != norm_effect_name:
+        add_alternate(spelling_variant)
+    for variant in lookup_variant_terms(effect_name):
+        add_alternate(variant)
+        spelling_variant = american_spelling_query_term(variant)
+        if spelling_variant and norm_text(spelling_variant) != norm_text(variant):
+            add_alternate(spelling_variant)
+
+    for alternate_term in alternate_terms:
+        alternate_string_codes, alternate_cui_codes = lookup_codes(
+            norm_text(alternate_term),
+            lexical_lookup_key(alternate_term),
+            lexical_token_set_key(alternate_term),
+        )
+        if alternate_string_codes or alternate_cui_codes:
+            return alternate_string_codes, alternate_cui_codes
 
     return string_codes, cui_codes
 
@@ -967,36 +1018,43 @@ def local_umls_codes_for_effect_name(
     search_url,
     limit,
     timeout_seconds,
+    mrconso_path="",
 ):
     umls_api_codes = set()
     umls_api_candidate_names = {}
-    for umls_api_candidate in local_umls_top_snomed_candidates(
-        effect_name,
-        search_url=search_url,
-        limit=limit,
-        timeout_seconds=timeout_seconds,
-        max_candidates=limit,
-        require_name_match=True,
-    ):
-        candidate_code = canonical_standard_snomed_code(
-            umls_api_candidate.get("code"),
-            known_snomed_codes,
-            standard_replacement_by_code,
-        )
-        candidate_name = (umls_api_candidate.get("name") or "").strip()
-        metadata = concept_metadata_by_code.get(candidate_code) or {}
-        concept_class = (metadata.get("concept_class_id") or "").strip()
-        if (
-            candidate_code
-            and candidate_code in known_snomed_codes
-            and not is_non_clinical_artifact_concept(metadata)
-            and not (metadata.get("invalid_reason") or "").strip()
-            and (metadata.get("standard_concept") or "").strip() == "S"
-            and concept_class in LOCAL_UMLS_ALLOWED_SNOMED_CLASSES
+    for query_term in local_umls_query_terms(effect_name, mrconso_path):
+        for umls_api_candidate in local_umls_top_snomed_candidates(
+            query_term,
+            search_url=search_url,
+            limit=limit,
+            timeout_seconds=timeout_seconds,
+            max_candidates=limit,
+            require_name_match=True,
         ):
-            umls_api_codes.add(candidate_code)
-            if candidate_name:
-                umls_api_candidate_names[candidate_code] = candidate_name
+            candidate_code = canonical_standard_snomed_code(
+                umls_api_candidate.get("code"),
+                known_snomed_codes,
+                standard_replacement_by_code,
+            )
+            candidate_name = (umls_api_candidate.get("name") or "").strip()
+            preferred_name = (name_by_code.get(candidate_code) or candidate_name).strip()
+            metadata = concept_metadata_by_code.get(candidate_code) or {}
+            concept_class = (metadata.get("concept_class_id") or "").strip()
+            if (
+                candidate_code
+                and candidate_code in known_snomed_codes
+                and (
+                    candidate_name_matches_term(effect_name, candidate_name)
+                    or candidate_name_matches_term(effect_name, preferred_name)
+                )
+                and not is_non_clinical_artifact_concept(metadata)
+                and not (metadata.get("invalid_reason") or "").strip()
+                and (metadata.get("standard_concept") or "").strip() == "S"
+                and concept_class in LOCAL_UMLS_ALLOWED_SNOMED_CLASSES
+            ):
+                umls_api_codes.add(candidate_code)
+                if candidate_name:
+                    umls_api_candidate_names[candidate_code] = candidate_name
     for candidate_code, candidate_name in umls_api_candidate_names.items():
         name_by_code.setdefault(candidate_code, candidate_name)
     return umls_api_codes
@@ -1142,6 +1200,7 @@ def main():
                 search_url=args.local_umls_search_url,
                 limit=args.local_umls_search_limit,
                 timeout_seconds=args.local_umls_search_timeout,
+                mrconso_path=args.mrconso,
             )
         effect_term_cache[effect_name] = {
             "string_codes": frozenset(string_codes),

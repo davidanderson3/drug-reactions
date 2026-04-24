@@ -1,4 +1,6 @@
+import csv
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -7,31 +9,837 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from build_drug_effect_pairs_snomed_report import (  # noqa: E402
+    aggregate_unmatched_rows_by_meddra,
+    apply_local_umls_only_confidence_floor,
     build_top_faers_reactions_by_ingredient,
     classify_no_match_reason,
+    collect_unmatched_candidate_details,
     collect_ranked_example_row,
     collected_example_rows,
     empty_example_collector,
+    filter_display_unmatched_candidates,
+    long_word_synonym_query_specs,
     mapping_quality_rating_value,
     mapping_source_example_cells,
     mapping_source_example_headers,
     preferred_mapping_count,
     pick_rows,
     render_all_unmatched_pairs_section_html,
+    render_combined_mapping_examples_table,
     render_mapping_source_section_html,
     render_mapping_source_summary_table,
     render_summary_metrics_table,
-    render_unmatched_local_umls_section_html,
+    render_top_faers_reactions_table,
     render_unmatched_recovery_section_html,
     render_unmatched_reason_summary_html,
     render_worst_mappings_section,
     row_matches_mapping_source,
     source_support_summary,
     unmatched_recovery_recommendation,
+    write_unmatched_choice_file,
 )
 
 
 class DrugEffectPairsReportTests(unittest.TestCase):
+    def test_apply_local_umls_only_confidence_floor_demotes_non_exactish_local_umls_only_row(self):
+        adjusted_rows, adjusted_row_count, adjusted_concept_count = apply_local_umls_only_confidence_floor(
+            [
+                {
+                    "effect_meddra_id": "10074902",
+                    "effect_name": "Expired product administered",
+                    "preferred_mapping_codes": "1290616008",
+                    "preferred_mapping_strings": "Vaccine product expired",
+                    "umls_api_codes": "1290616008",
+                    "meddra_snomed_mapping_confidence_score": "0.73",
+                    "meddra_snomed_mapping_confidence_basis": "Local UMLS search; single preferred code retained",
+                }
+            ],
+            0.70,
+        )
+
+        self.assertEqual(adjusted_row_count, 1)
+        self.assertEqual(adjusted_concept_count, 1)
+        self.assertEqual(adjusted_rows[0]["preferred_mapping_codes"], "")
+        self.assertEqual(adjusted_rows[0]["meddra_snomed_mapping_confidence"], "none")
+        self.assertIn("failed exact-ish preferred-label check", adjusted_rows[0]["meddra_snomed_mapping_confidence_basis"])
+
+    def test_filter_display_unmatched_candidates_keeps_thresholded_rows_then_backfills_to_three(self):
+        candidates = [
+            {"code": "1", "name": "Top above threshold", "lexical_score": 0.62},
+            {"code": "2", "name": "Second below threshold", "lexical_score": 0.31},
+            {"code": "3", "name": "Third below threshold", "lexical_score": 0.28},
+            {"code": "4", "name": "Fourth below threshold", "lexical_score": 0.22},
+        ]
+
+        filtered = filter_display_unmatched_candidates(candidates)
+
+        self.assertEqual([candidate["code"] for candidate in filtered], ["1", "2", "3"])
+
+    def test_filter_display_unmatched_candidates_can_return_more_than_three_when_scores_clear_threshold(self):
+        candidates = [
+            {"code": str(index), "name": f"Candidate {index}", "lexical_score": score}
+            for index, score in enumerate([0.91, 0.84, 0.79, 0.66, 0.58, 0.41, 0.39], start=1)
+        ]
+
+        filtered = filter_display_unmatched_candidates(candidates)
+
+        self.assertEqual([candidate["code"] for candidate in filtered], ["1", "2", "3", "4", "5"])
+
+    def test_collect_unmatched_candidate_details_does_not_backfill_with_one_word_fragments(self):
+        import gzip
+        import build_drug_effect_pairs_snomed_report as mod
+        import pickle
+        from types import SimpleNamespace
+
+        original = mod.local_umls_top_snomed_candidates
+        with tempfile.NamedTemporaryFile(suffix=".pkl.gz") as tmp:
+            with gzip.open(tmp.name, "wb") as f:
+                pickle.dump(
+                    {
+                        "candidates": (
+                            {
+                                "c1": {
+                                    "code": "1",
+                                    "name": "Off label finding",
+                                    "names": ["Off label finding"],
+                                    "token_union": {"off", "label", "finding"},
+                                },
+                                "c2": {
+                                    "code": "2",
+                                    "name": "Off",
+                                    "names": ["Off"],
+                                    "token_union": {"off"},
+                                },
+                                "c3": {
+                                    "code": "3",
+                                    "name": "Use",
+                                    "names": ["Use"],
+                                    "token_union": {"use"},
+                                },
+                            },
+                            {"off": 1.0, "label": 1.5, "finding": 0.8, "use": 1.0},
+                            {"off": {"c1", "c2"}, "label": {"c1"}, "finding": {"c1"}, "use": {"c3"}},
+                        )
+                    },
+                    f,
+                )
+
+            try:
+                mod.local_umls_top_snomed_candidates = lambda *args, **kwargs: []
+                details = collect_unmatched_candidate_details(
+                    [{"effect_meddra_id": "1001", "effect_name": "Off label use"}],
+                    SimpleNamespace(candidate_cache=tmp.name, unmatched_candidate_reranker="off"),
+                )
+            finally:
+                mod.local_umls_top_snomed_candidates = original
+
+        self.assertEqual(
+            [candidate["code"] for candidate in details[("1001", "Off label use")]],
+            [],
+        )
+
+    def test_collect_unmatched_candidate_details_blocks_overgeneral_single_word_and_direction_only_candidates(self):
+        import gzip
+        import pickle
+        from types import SimpleNamespace
+
+        with tempfile.NamedTemporaryFile(suffix=".pkl.gz") as tmp:
+            with gzip.open(tmp.name, "wb") as f:
+                pickle.dump(
+                    {
+                        "candidates": (
+                            {
+                                "c1": {
+                                    "code": "1",
+                                    "name": "Increased by",
+                                    "names": ["Increased by"],
+                                    "token_union": {"increased", "by"},
+                                },
+                                "c2": {
+                                    "code": "2",
+                                    "name": "Increased hemoglobin",
+                                    "names": ["Increased hemoglobin"],
+                                    "token_union": {"increased", "hemoglobin"},
+                                },
+                                "c3": {
+                                    "code": "3",
+                                    "name": "Hemoglobin increased",
+                                    "names": ["Hemoglobin increased"],
+                                    "token_union": {"hemoglobin", "increased"},
+                                },
+                            },
+                            {"increased": 1.0, "hemoglobin": 1.2, "by": 0.2},
+                            {"increased": {"c1", "c2", "c3"}, "hemoglobin": {"c2", "c3"}, "by": {"c1"}},
+                        )
+                    },
+                    f,
+                )
+
+            details = collect_unmatched_candidate_details(
+                [{"effect_meddra_id": "1001", "effect_name": "Glycosylated haemoglobin increased"}],
+                SimpleNamespace(candidate_cache=tmp.name, unmatched_candidate_reranker="off"),
+            )
+
+        names = [candidate["name"] for candidate in details[("1001", "Glycosylated haemoglobin increased")]]
+        self.assertNotIn("Increased by", names)
+
+    def test_collect_unmatched_candidate_details_uses_stricter_product_event_path(self):
+        import gzip
+        import build_drug_effect_pairs_snomed_report as mod
+        import pickle
+        import tempfile
+        from types import SimpleNamespace
+
+        original = mod.local_umls_top_snomed_candidates
+        with tempfile.NamedTemporaryFile(suffix=".pkl.gz") as tmp:
+            with gzip.open(tmp.name, "wb") as f:
+                pickle.dump(
+                    {
+                        "candidates": (
+                            {
+                                "c1": {
+                                    "code": "1",
+                                    "name": "Ability to get off a bed",
+                                    "names": ["Ability to get off a bed"],
+                                    "token_union": {"ability", "get", "off", "bed"},
+                                },
+                                "c2": {
+                                    "code": "2",
+                                    "name": "Off-label medication use",
+                                    "names": ["Off-label medication use"],
+                                    "token_union": {"off", "label", "medication", "use"},
+                                },
+                                "c3": {
+                                    "code": "3",
+                                    "name": "Drug used for unapproved indication",
+                                    "names": ["Drug used for unapproved indication"],
+                                    "token_union": {"drug", "used", "unapproved", "indication"},
+                                },
+                            },
+                            {"ability": 1.0, "get": 1.0, "off": 1.0, "bed": 1.0, "label": 1.2, "medication": 1.5, "use": 0.5, "drug": 1.2, "unapproved": 1.4, "indication": 1.3},
+                            {"ability": {"c1"}, "get": {"c1"}, "off": {"c1", "c2"}, "bed": {"c1"}, "label": {"c2"}, "medication": {"c2"}, "use": {"c2"}, "drug": {"c3"}, "unapproved": {"c3"}, "indication": {"c3"}},
+                        )
+                    },
+                    f,
+                )
+
+            try:
+                mod.local_umls_top_snomed_candidates = lambda *args, **kwargs: []
+                details = collect_unmatched_candidate_details(
+                    [{"effect_meddra_id": "10053762", "effect_name": "Off label use"}],
+                    SimpleNamespace(candidate_cache=tmp.name, unmatched_candidate_reranker="off"),
+                )
+            finally:
+                mod.local_umls_top_snomed_candidates = original
+
+        names = [candidate["name"] for candidate in details[("10053762", "Off label use")]]
+        self.assertIn("Off-label medication use", names)
+        self.assertNotIn("Ability to get off a bed", names)
+
+    def test_collect_unmatched_candidate_details_adds_drop_one_word_and_us_spelling_queries(self):
+        import gzip
+        import build_drug_effect_pairs_snomed_report as mod
+        import pickle
+        import tempfile
+        from types import SimpleNamespace
+
+        original = mod.local_umls_top_snomed_candidates
+        with tempfile.NamedTemporaryFile(suffix=".pkl.gz") as tmp:
+            with gzip.open(tmp.name, "wb") as f:
+                pickle.dump(
+                    {
+                        "candidates": (
+                            {
+                                "c1": {
+                                    "code": "1",
+                                    "name": "Decreased xanthine",
+                                    "names": ["Decreased xanthine"],
+                                    "token_union": {"decreased", "xanthine"},
+                                },
+                                "c2": {
+                                    "code": "2",
+                                    "name": "Glycosylated hemoglobin",
+                                    "names": ["Glycosylated hemoglobin"],
+                                    "token_union": {"glycosylated", "hemoglobin"},
+                                },
+                                "c3": {
+                                    "code": "3",
+                                    "name": "Hemoglobin decreased",
+                                    "names": ["Hemoglobin decreased"],
+                                    "token_union": {"hemoglobin", "decreased"},
+                                },
+                            },
+                            {"decreased": 1.0, "xanthine": 1.0, "glycosylated": 2.0, "hemoglobin": 2.0},
+                            {"decreased": {"c1", "c3"}, "xanthine": {"c1"}, "glycosylated": {"c2"}, "hemoglobin": {"c2", "c3"}},
+                        )
+                    },
+                    f,
+                )
+
+            try:
+                mod.local_umls_top_snomed_candidates = lambda *args, **kwargs: []
+                details = collect_unmatched_candidate_details(
+                    [{"effect_meddra_id": "10018482", "effect_name": "Glycosylated haemoglobin decreased"}],
+                    SimpleNamespace(candidate_cache=tmp.name, unmatched_candidate_reranker="off"),
+                )
+            finally:
+                mod.local_umls_top_snomed_candidates = original
+
+        candidates = details[("10018482", "Glycosylated haemoglobin decreased")]
+        candidate_names = [candidate["name"] for candidate in candidates]
+        self.assertIn("Glycosylated hemoglobin", candidate_names)
+        self.assertIn("Hemoglobin decreased", candidate_names)
+        self.assertTrue(
+            any(
+                "query_drop_one_word_query" in candidate["sources"]
+                or "query_us_spelling_query" in candidate["sources"]
+                for candidate in candidates
+            )
+        )
+
+    def test_long_word_synonym_query_specs_can_expand_from_umls_token_synonyms(self):
+        import build_drug_effect_pairs_snomed_report as mod
+
+        original = mod.load_umls_long_word_query_synonyms
+        try:
+            mod.load_umls_long_word_query_synonyms = lambda _path: {"glycosylate": ["glycated"]}
+            specs = long_word_synonym_query_specs(
+                "Glycosylated haemoglobin decreased",
+                "/tmp/fake-mrconso.rrf",
+            )
+        finally:
+            mod.load_umls_long_word_query_synonyms = original
+
+        terms = [spec["term"] for spec in specs if spec["source"] == "umls_word_synonym_query"]
+        self.assertIn("Glycated haemoglobin decreased", terms)
+
+    def test_long_word_synonym_query_specs_can_expand_from_general_thesaurus(self):
+        specs = long_word_synonym_query_specs("Sensitive skin", "")
+
+        by_source = {(spec["term"], spec["source"]) for spec in specs}
+        self.assertIn(("Sensitivity skin", "general_thesaurus_query"), by_source)
+        self.assertIn(("skin sensitivity", "general_thesaurus_query"), by_source)
+
+    def test_long_word_synonym_query_specs_allow_shorter_general_thesaurus_replacements(self):
+        specs = long_word_synonym_query_specs("Ocular discomfort", "")
+
+        by_source = {(spec["term"], spec["source"]) for spec in specs}
+        self.assertIn(("Ocular pain", "general_thesaurus_query"), by_source)
+
+    def test_collect_unmatched_candidate_details_adds_medical_condition_rewrite_queries(self):
+        import gzip
+        import build_drug_effect_pairs_snomed_report as mod
+        import pickle
+        import tempfile
+        from types import SimpleNamespace
+
+        original = mod.local_umls_top_snomed_candidates
+        with tempfile.NamedTemporaryFile(suffix=".pkl.gz") as tmp:
+            with gzip.open(tmp.name, "wb") as f:
+                pickle.dump(
+                    {
+                        "candidates": (
+                            {
+                                "c1": {
+                                    "code": "1",
+                                    "name": "Mood disorder due to a general medical condition (disorder)",
+                                    "names": ["Mood disorder due to a general medical condition (disorder)"],
+                                    "token_union": {
+                                        "mood",
+                                        "disorder",
+                                        "due",
+                                        "to",
+                                        "general",
+                                        "medical",
+                                        "condition",
+                                    },
+                                },
+                                "c2": {
+                                    "code": "2",
+                                    "name": "Sleep disorder",
+                                    "names": ["Sleep disorder"],
+                                    "token_union": {"sleep", "disorder"},
+                                },
+                                "c3": {
+                                    "code": "3",
+                                    "name": "Anxiety disorder due to a general medical condition (disorder)",
+                                    "names": ["Anxiety disorder due to a general medical condition (disorder)"],
+                                    "token_union": {
+                                        "anxiety",
+                                        "disorder",
+                                        "due",
+                                        "to",
+                                        "general",
+                                        "medical",
+                                        "condition",
+                                    },
+                                },
+                            },
+                            {
+                                "sleep": 2.0,
+                                "disorder": 1.0,
+                                "mood": 1.5,
+                                "anxiety": 1.5,
+                                "general": 0.5,
+                                "medical": 0.5,
+                                "condition": 0.5,
+                            },
+                            {
+                                "sleep": {"c2"},
+                                "disorder": {"c1", "c2", "c3"},
+                                "mood": {"c1"},
+                                "anxiety": {"c3"},
+                                "general": {"c1", "c3"},
+                                "medical": {"c1", "c3"},
+                                "condition": {"c1", "c3"},
+                            },
+                        )
+                    },
+                    f,
+                )
+
+            try:
+                mod.local_umls_top_snomed_candidates = lambda *args, **kwargs: []
+                details = collect_unmatched_candidate_details(
+                    [{"effect_meddra_id": "10063910", "effect_name": "Sleep disorder due to a general medical condition"}],
+                    SimpleNamespace(candidate_cache=tmp.name, unmatched_candidate_reranker="off"),
+                )
+            finally:
+                mod.local_umls_top_snomed_candidates = original
+
+        candidates = details[("10063910", "Sleep disorder due to a general medical condition")]
+        by_name = {candidate["name"]: candidate for candidate in candidates}
+        self.assertIn("Sleep disorder", by_name)
+        self.assertIn("query_medical_condition_rewrite", by_name["Sleep disorder"]["sources"])
+
+    def test_collect_unmatched_candidate_details_learns_exact_saved_selection(self):
+        import gzip
+        import pickle
+        import tempfile
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            choice_path = Path(tmpdir) / "choices.tsv"
+            choice_path.write_text(
+                "\t".join(
+                    [
+                        "Drugs",
+                        "effect_meddra_id",
+                        "effect_name",
+                        "unmatched_pair_count",
+                        "faers_case_count",
+                        "likely_reason_no_match",
+                        "selected_candidate_rank",
+                        "selected_candidate_code",
+                        "selected_candidate_name",
+                        "selection_notes",
+                    ]
+                )
+                + "\n"
+                + "\t".join(
+                    [
+                        "semaglutide",
+                        "1001",
+                        "Alpha effect",
+                        "1",
+                        "1",
+                        "Lexical / representation gap",
+                        "2",
+                        "222",
+                        "Alpha syndrome",
+                        "",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            with tempfile.NamedTemporaryFile(suffix=".pkl.gz") as tmp:
+                with gzip.open(tmp.name, "wb") as f:
+                    pickle.dump(
+                        {
+                            "candidates": (
+                                {
+                                    "c1": {
+                                        "code": "111",
+                                        "name": "Alpha condition",
+                                        "names": ["Alpha condition"],
+                                        "token_union": {"alpha", "condition"},
+                                    },
+                                    "c2": {
+                                        "code": "222",
+                                        "name": "Alpha syndrome",
+                                        "names": ["Alpha syndrome"],
+                                        "token_union": {"alpha", "syndrome"},
+                                    },
+                                },
+                                {"alpha": 1.0, "condition": 1.0, "syndrome": 1.0},
+                                {"alpha": {"c1", "c2"}, "condition": {"c1"}, "syndrome": {"c2"}},
+                            )
+                        },
+                        f,
+                    )
+
+                details = collect_unmatched_candidate_details(
+                    [{"effect_meddra_id": "1001", "effect_name": "Alpha effect"}],
+                    SimpleNamespace(
+                        candidate_cache=tmp.name,
+                        unmatched_candidate_reranker="off",
+                        unmatched_choice_out=str(choice_path),
+                    ),
+                )
+
+        candidates = details[("1001", "Alpha effect")]
+        self.assertEqual(candidates[0]["code"], "222")
+        self.assertIn("manual_selection_exact", candidates[0]["sources"])
+
+    def test_collect_unmatched_candidate_details_keeps_exact_saved_selection_even_if_not_regenerated(self):
+        import gzip
+        import pickle
+        import tempfile
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            choice_path = Path(tmpdir) / "choices.tsv"
+            choice_path.write_text(
+                "\t".join(
+                    [
+                        "Drugs",
+                        "effect_meddra_id",
+                        "effect_name",
+                        "unmatched_pair_count",
+                        "faers_case_count",
+                        "likely_reason_no_match",
+                        "selected_candidate_rank",
+                        "selected_candidate_code",
+                        "selected_candidate_name",
+                        "selection_notes",
+                    ]
+                )
+                + "\n"
+                + "\t".join(
+                    [
+                        "semaglutide",
+                        "1001",
+                        "Alpha effect",
+                        "1",
+                        "1",
+                        "Lexical / representation gap",
+                        "1",
+                        "999",
+                        "Manual Alpha pick",
+                        "",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            with tempfile.NamedTemporaryFile(suffix=".pkl.gz") as tmp:
+                with gzip.open(tmp.name, "wb") as f:
+                    pickle.dump(
+                        {
+                            "candidates": (
+                                {
+                                    "c1": {
+                                        "code": "111",
+                                        "name": "Alpha condition",
+                                        "names": ["Alpha condition"],
+                                        "token_union": {"alpha", "condition"},
+                                    },
+                                },
+                                {"alpha": 1.0, "condition": 1.0},
+                                {"alpha": {"c1"}, "condition": {"c1"}},
+                            )
+                        },
+                        f,
+                    )
+
+                details = collect_unmatched_candidate_details(
+                    [{"effect_meddra_id": "1001", "effect_name": "Alpha effect"}],
+                    SimpleNamespace(
+                        candidate_cache=tmp.name,
+                        unmatched_candidate_reranker="off",
+                        unmatched_choice_out=str(choice_path),
+                    ),
+                )
+
+        candidates = details[("1001", "Alpha effect")]
+        self.assertEqual(candidates[0]["code"], "999")
+        self.assertEqual(candidates[0]["name"], "Manual Alpha pick")
+        self.assertIn("manual_selection_exact", candidates[0]["sources"])
+
+    def test_collect_unmatched_candidate_details_learns_from_similar_saved_selections(self):
+        import gzip
+        import build_drug_effect_pairs_snomed_report as mod
+        import pickle
+        import tempfile
+        from types import SimpleNamespace
+
+        original = mod.local_umls_top_snomed_candidates
+        with tempfile.TemporaryDirectory() as tmpdir:
+            choice_path = Path(tmpdir) / "choices.tsv"
+            choice_path.write_text(
+                "\t".join(
+                    [
+                        "Drugs",
+                        "effect_meddra_id",
+                        "effect_name",
+                        "unmatched_pair_count",
+                        "faers_case_count",
+                        "likely_reason_no_match",
+                        "selected_candidate_rank",
+                        "selected_candidate_code",
+                        "selected_candidate_name",
+                        "selection_notes",
+                    ]
+                )
+                + "\n"
+                + "\t".join(
+                    [
+                        "semaglutide",
+                        "1002",
+                        "Injection site discharge",
+                        "1",
+                        "1",
+                        "Compound site / lesion wording",
+                        "2",
+                        "222",
+                        "Injection site disorder",
+                        "",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            with tempfile.NamedTemporaryFile(suffix=".pkl.gz") as tmp:
+                with gzip.open(tmp.name, "wb") as f:
+                    pickle.dump(
+                        {
+                            "candidates": (
+                                {
+                                    "c1": {
+                                        "code": "111",
+                                        "name": "Injection site warmth",
+                                        "names": ["Injection site warmth"],
+                                        "token_union": {"injection", "site", "warmth"},
+                                    },
+                                    "c2": {
+                                        "code": "222",
+                                        "name": "Injection site disorder",
+                                        "names": ["Injection site disorder"],
+                                        "token_union": {"injection", "site", "disorder"},
+                                    },
+                                },
+                                {"injection": 1.0, "site": 1.0, "warmth": 2.0, "disorder": 0.5},
+                                {"injection": {"c1", "c2"}, "site": {"c1", "c2"}, "warmth": {"c1"}, "disorder": {"c2"}},
+                            )
+                        },
+                        f,
+                    )
+
+                try:
+                    mod.local_umls_top_snomed_candidates = lambda *args, **kwargs: []
+                    details = collect_unmatched_candidate_details(
+                        [{"effect_meddra_id": "1003", "effect_name": "Injection site warmth"}],
+                        SimpleNamespace(
+                            candidate_cache=tmp.name,
+                            unmatched_candidate_reranker="off",
+                            unmatched_choice_out=str(choice_path),
+                        ),
+                    )
+                finally:
+                    mod.local_umls_top_snomed_candidates = original
+
+        candidates = details[("1003", "Injection site warmth")]
+        self.assertEqual(candidates[0]["code"], "222")
+        self.assertIn("manual_selection_learning", candidates[0]["sources"])
+
+    def test_render_all_unmatched_pairs_section_can_promote_multiple_pubmedbert_winners(self):
+        import gzip
+        import build_drug_effect_pairs_snomed_report as mod
+        import pickle
+        import tempfile
+        from types import SimpleNamespace
+
+        original_local = mod.local_umls_top_snomed_candidates
+        original_available = mod.pubmedbert_available
+        original_rerank = mod.rerank_candidate_specs_with_pubmedbert
+        with tempfile.NamedTemporaryFile(suffix=".pkl.gz") as tmp:
+            with gzip.open(tmp.name, "wb") as f:
+                pickle.dump(
+                    {
+                        "candidates": (
+                            {
+                                "c1": {
+                                    "code": "1",
+                                    "name": "Injection site disorder",
+                                    "names": ["Injection site disorder"],
+                                    "token_union": {"injection", "site", "disorder"},
+                                },
+                                "c2": {
+                                    "code": "2",
+                                    "name": "Injection site abscess",
+                                    "names": ["Injection site abscess"],
+                                    "token_union": {"injection", "site", "abscess"},
+                                },
+                                "c3": {
+                                    "code": "3",
+                                    "name": "Injection site hemorrhage",
+                                    "names": ["Injection site hemorrhage"],
+                                    "token_union": {"injection", "site", "hemorrhage"},
+                                },
+                            },
+                            {"injection": 1.0, "site": 1.0, "disorder": 1.0, "abscess": 1.0, "hemorrhage": 1.0},
+                            {"injection": {"c1", "c2", "c3"}, "site": {"c1", "c2", "c3"}, "disorder": {"c1"}, "abscess": {"c2"}, "hemorrhage": {"c3"}},
+                        )
+                    },
+                    f,
+                )
+
+            try:
+                mod.local_umls_top_snomed_candidates = lambda *args, **kwargs: []
+                mod.pubmedbert_available = lambda *args, **kwargs: True
+                mod.rerank_candidate_specs_with_pubmedbert = lambda *args, **kwargs: {
+                    0: [
+                        {
+                            "code": "2",
+                            "name": "Injection site abscess",
+                            "semantic_score": 0.97,
+                            "combined_score": 0.91,
+                        },
+                        {
+                            "code": "3",
+                            "name": "Injection site hemorrhage",
+                            "semantic_score": 0.96,
+                            "combined_score": 0.90,
+                        },
+                    ]
+                }
+                html = render_all_unmatched_pairs_section_html(
+                    [
+                        {
+                            "ingredient_name": "semaglutide",
+                            "effect_meddra_id": "10065600",
+                            "effect_name": "Injection site discharge",
+                            "faers_case_count": "158",
+                            "max_incidence_per_1000": "11.1",
+                            "max_multiple_of_avg": "2.20",
+                            "meddra_snomed_mapping_confidence_basis": "No retained MedDRA-SNOMED mapping",
+                        }
+                    ],
+                    "ingredient_name",
+                    "",
+                    SimpleNamespace(
+                        candidate_cache=tmp.name,
+                        unmatched_candidate_reranker="pubmedbert",
+                        pubmedbert_python="/tmp/python",
+                        pubmedbert_model="/tmp/model",
+                        unmatched_pubmedbert_candidate_limit=5,
+                    ),
+                    choice_file_name="choices.tsv",
+                )
+            finally:
+                mod.local_umls_top_snomed_candidates = original_local
+                mod.pubmedbert_available = original_available
+                mod.rerank_candidate_specs_with_pubmedbert = original_rerank
+
+        self.assertLess(html.index("Injection site abscess"), html.index("Injection site disorder"))
+        self.assertLess(html.index("Injection site hemorrhage"), html.index("Injection site disorder"))
+
+    def test_collect_unmatched_candidate_details_reorders_full_shortlist_by_pubmedbert_scores(self):
+        import gzip
+        import build_drug_effect_pairs_snomed_report as mod
+        import pickle
+        import tempfile
+        from types import SimpleNamespace
+
+        original_local = mod.local_umls_top_snomed_candidates
+        original_available = mod.pubmedbert_available
+        original_rerank = mod.rerank_candidate_specs_with_pubmedbert
+        with tempfile.NamedTemporaryFile(suffix=".pkl.gz") as tmp:
+            with gzip.open(tmp.name, "wb") as f:
+                pickle.dump(
+                    {
+                        "candidates": (
+                            {
+                                "c1": {
+                                    "code": "1",
+                                    "name": "Dose timing issue",
+                                    "names": ["Dose timing issue"],
+                                    "token_union": {"dose", "timing", "issue"},
+                                },
+                                "c2": {
+                                    "code": "2",
+                                    "name": "Drug dose omission",
+                                    "names": ["Drug dose omission"],
+                                    "token_union": {"drug", "dose", "omission"},
+                                },
+                                "c3": {
+                                    "code": "3",
+                                    "name": "Delayed drug dose",
+                                    "names": ["Delayed drug dose"],
+                                    "token_union": {"delayed", "drug", "dose"},
+                                },
+                            },
+                            {"dose": 1.0, "timing": 1.0, "issue": 1.0, "drug": 1.0, "omission": 1.0, "delayed": 1.0},
+                            {"dose": {"c1", "c2", "c3"}, "timing": {"c1"}, "issue": {"c1"}, "drug": {"c2", "c3"}, "omission": {"c2"}, "delayed": {"c3"}},
+                        )
+                    },
+                    f,
+                )
+
+            try:
+                mod.local_umls_top_snomed_candidates = lambda *args, **kwargs: []
+                mod.pubmedbert_available = lambda *args, **kwargs: True
+                mod.rerank_candidate_specs_with_pubmedbert = lambda *args, **kwargs: {
+                    0: [
+                        {
+                            "code": "2",
+                            "name": "Drug dose omission",
+                            "semantic_score": 0.98,
+                            "combined_score": 0.85,
+                            "semantic_model_names": ["sapbert", "pubmedbert"],
+                        },
+                        {
+                            "code": "3",
+                            "name": "Delayed drug dose",
+                            "semantic_score": 0.97,
+                            "combined_score": 0.74,
+                            "semantic_model_names": ["sapbert", "pubmedbert"],
+                        },
+                        {
+                            "code": "1",
+                            "name": "Dose timing issue",
+                            "semantic_score": 0.65,
+                            "combined_score": 0.72,
+                            "semantic_model_names": ["sapbert", "pubmedbert"],
+                        },
+                    ]
+                }
+                details = collect_unmatched_candidate_details(
+                    [{"effect_meddra_id": "1001", "effect_name": "Drug dose omission by device"}],
+                    SimpleNamespace(
+                        candidate_cache=tmp.name,
+                        unmatched_candidate_reranker="pubmedbert",
+                        pubmedbert_python="/tmp/python",
+                        pubmedbert_model="/tmp/model",
+                        unmatched_pubmedbert_candidate_limit=5,
+                    ),
+                )
+            finally:
+                mod.local_umls_top_snomed_candidates = original_local
+                mod.pubmedbert_available = original_available
+                mod.rerank_candidate_specs_with_pubmedbert = original_rerank
+
+        candidates = details[("1001", "Drug dose omission by device")]
+        self.assertEqual([candidate["code"] for candidate in candidates[:2]], ["2", "3"])
+        self.assertEqual(candidates[0]["sources"][0], "sapbert")
+        self.assertIn("sapbert", candidates[0]["sources"])
+        self.assertIn("pubmedbert", candidates[0]["sources"])
+        self.assertEqual(candidates[1]["sources"][0], "sapbert")
+
     def test_unmatched_recovery_recommendation_auto_accepts_near_exact_match(self):
         recommendation = unmatched_recovery_recommendation(
             "Hearing disability",
@@ -68,32 +876,47 @@ class DrugEffectPairsReportTests(unittest.TestCase):
         self.assertEqual(recommendation["status"], "review")
         self.assertIn("slightly broader", recommendation["basis"])
 
-    def test_top_faers_reactions_are_ranked_by_relative_to_avg_then_incidence(self):
+    def test_top_faers_reactions_are_ranked_by_pooled_incidence_ratio_then_incidence(self):
         ranked = build_top_faers_reactions_by_ingredient(
             [
                 {
                     "ingredient_name": "semaglutide",
                     "effect_name": "High cases lower enrichment",
-                    "faers_case_count": "100",
-                    "max_incidence_per_1000": "10.0",
-                    "max_multiple_of_avg": "2.0",
+                    "faers_case_count": "30",
+                    "faers_exposed_case_count": "100",
                     "meddra_snomed_mapping_confidence_score": "0.90",
                 },
                 {
                     "ingredient_name": "semaglutide",
                     "effect_name": "Lower cases higher enrichment",
                     "faers_case_count": "20",
-                    "max_incidence_per_1000": "6.0",
-                    "max_multiple_of_avg": "5.0",
+                    "faers_exposed_case_count": "100",
                     "meddra_snomed_mapping_confidence_score": "0.90",
                 },
                 {
                     "ingredient_name": "semaglutide",
                     "effect_name": "Same enrichment higher incidence",
-                    "faers_case_count": "5",
-                    "max_incidence_per_1000": "8.0",
-                    "max_multiple_of_avg": "5.0",
+                    "faers_case_count": "40",
+                    "faers_exposed_case_count": "100",
                     "meddra_snomed_mapping_confidence_score": "0.90",
+                },
+                {
+                    "ingredient_name": "liraglutide",
+                    "effect_name": "High cases lower enrichment",
+                    "faers_case_count": "15",
+                    "faers_exposed_case_count": "100",
+                },
+                {
+                    "ingredient_name": "liraglutide",
+                    "effect_name": "Lower cases higher enrichment",
+                    "faers_case_count": "5",
+                    "faers_exposed_case_count": "100",
+                },
+                {
+                    "ingredient_name": "liraglutide",
+                    "effect_name": "Same enrichment higher incidence",
+                    "faers_case_count": "10",
+                    "faers_exposed_case_count": "100",
                 },
             ],
             "ingredient_name",
@@ -107,6 +930,192 @@ class DrugEffectPairsReportTests(unittest.TestCase):
                 "High cases lower enrichment",
             ],
         )
+
+    def test_top_faers_reactions_select_highest_case_rows_then_sort_by_relative_to_avg(self):
+        ranked = build_top_faers_reactions_by_ingredient(
+            [
+                {
+                    "ingredient_name": "semaglutide",
+                    "effect_name": "High cases lower enrichment",
+                    "faers_case_count": "100",
+                    "faers_exposed_case_count": "100",
+                },
+                {
+                    "ingredient_name": "semaglutide",
+                    "effect_name": "Middle cases highest enrichment",
+                    "faers_case_count": "50",
+                    "faers_exposed_case_count": "100",
+                },
+                {
+                    "ingredient_name": "semaglutide",
+                    "effect_name": "Low cases extreme enrichment",
+                    "faers_case_count": "1",
+                    "faers_exposed_case_count": "100",
+                },
+            ]
+            + [
+                {
+                    "ingredient_name": "semaglutide",
+                    "effect_name": f" filler {index:02d}",
+                    "faers_case_count": str(49 - index),
+                    "faers_exposed_case_count": "100",
+                }
+                for index in range(9)
+            ]
+            + [
+                {
+                    "ingredient_name": "liraglutide",
+                    "effect_name": "High cases lower enrichment",
+                    "faers_case_count": "50",
+                    "faers_exposed_case_count": "100",
+                },
+                {
+                    "ingredient_name": "liraglutide",
+                    "effect_name": "Middle cases highest enrichment",
+                    "faers_case_count": "5",
+                    "faers_exposed_case_count": "100",
+                },
+                {
+                    "ingredient_name": "liraglutide",
+                    "effect_name": "Low cases extreme enrichment",
+                    "faers_case_count": "0",
+                    "faers_exposed_case_count": "100",
+                },
+            ]
+            + [
+                {
+                    "ingredient_name": "liraglutide",
+                    "effect_name": f" filler {index:02d}",
+                    "faers_case_count": str(49 - index),
+                    "faers_exposed_case_count": "100",
+                }
+                for index in range(9)
+            ],
+            "ingredient_name",
+        )
+
+        self.assertEqual(
+            [row["effect_name"] for row in ranked["semaglutide"][:2]],
+            [
+                "Middle cases highest enrichment",
+                "High cases lower enrichment",
+            ],
+        )
+        self.assertNotIn(
+            "Low cases extreme enrichment",
+            [row["effect_name"] for row in ranked["semaglutide"]],
+        )
+
+    def test_render_top_faers_reactions_table_uses_highest_case_rows_per_ingredient(self):
+        html = render_top_faers_reactions_table(
+            [
+                {
+                    "ingredient_name": "semaglutide",
+                    "effect_name": "High cases lower enrichment",
+                    "faers_case_count": "100",
+                    "faers_exposed_case_count": "100",
+                    "preferred_mapping_codes": "123",
+                },
+                {
+                    "ingredient_name": "semaglutide",
+                    "effect_name": "Middle cases highest enrichment",
+                    "faers_case_count": "50",
+                    "faers_exposed_case_count": "100",
+                    "preferred_mapping_codes": "456",
+                },
+                {
+                    "ingredient_name": "semaglutide",
+                    "effect_name": "Low cases extreme enrichment",
+                    "faers_case_count": "1",
+                    "faers_exposed_case_count": "100",
+                    "preferred_mapping_codes": "789",
+                },
+                {
+                    "ingredient_name": "liraglutide",
+                    "effect_name": "High cases lower enrichment",
+                    "faers_case_count": "50",
+                    "faers_exposed_case_count": "100",
+                    "preferred_mapping_codes": "123",
+                },
+                {
+                    "ingredient_name": "liraglutide",
+                    "effect_name": "Middle cases highest enrichment",
+                    "faers_case_count": "5",
+                    "faers_exposed_case_count": "100",
+                    "preferred_mapping_codes": "456",
+                },
+                {
+                    "ingredient_name": "liraglutide",
+                    "effect_name": "Low cases extreme enrichment",
+                    "faers_case_count": "0",
+                    "faers_exposed_case_count": "100",
+                    "preferred_mapping_codes": "789",
+                },
+            ],
+            "ingredient_name",
+        )
+
+        self.assertIn("Middle cases highest enrichment", html)
+        self.assertIn("High cases lower enrichment", html)
+        self.assertIn("Low cases extreme enrichment", html)
+        self.assertIn("should be reviewed before being treated as a stable comparative estimate", html)
+        self.assertIn("Estimated incidence ratio compared to other GLP-1s", html)
+        self.assertNotIn("Relative to avg", html)
+        self.assertNotIn("Max incidence / 1,000", html)
+        self.assertNotIn("Incidence / 1,000", html)
+        self.assertNotIn("Other GLP-1s / 1,000", html)
+        self.assertIn(">Inf<", html)
+
+    def test_render_top_faers_reactions_table_rounds_estimated_incidence_ratio_to_two_decimals(self):
+        html = render_top_faers_reactions_table(
+            [
+                {
+                    "ingredient_name": "semaglutide",
+                    "effect_name": "Rounded incidence",
+                    "faers_case_count": "271",
+                    "faers_exposed_case_count": "25000",
+                    "preferred_mapping_codes": "123",
+                },
+                {
+                    "ingredient_name": "liraglutide",
+                    "effect_name": "Rounded incidence",
+                    "faers_case_count": "5",
+                    "faers_exposed_case_count": "1000",
+                    "preferred_mapping_codes": "456",
+                },
+            ],
+            "ingredient_name",
+        )
+
+        self.assertIn(">2.17<", html)
+        self.assertNotIn(">2.166<", html)
+
+    def test_render_top_faers_reactions_table_excludes_ingredients_with_too_few_reports(self):
+        html = render_top_faers_reactions_table(
+            [
+                {
+                    "ingredient_name": "semaglutide",
+                    "effect_name": "Nausea",
+                    "faers_case_count": "100",
+                    "faers_exposed_case_count": "100",
+                    "preferred_mapping_codes": "123",
+                },
+                {
+                    "ingredient_name": "lixisenatide",
+                    "effect_name": "Fatigue",
+                    "faers_case_count": "2",
+                    "faers_exposed_case_count": "2",
+                    "preferred_mapping_codes": "456",
+                },
+            ],
+            "ingredient_name",
+        )
+
+        self.assertIn("For <code>lixisenatide</code>, there were too few reports for meaningful analysis", html)
+        self.assertIn("semaglutide", html)
+        self.assertIn("Nausea", html)
+        self.assertNotIn("<td><code>lixisenatide</code></td>", html)
+        self.assertNotIn("Fatigue", html)
 
     def test_classify_no_match_reason_marks_injection_site_terms_as_compound_site_wording(self):
         category, _reason = classify_no_match_reason({"effect_name": "Injection site discharge"})
@@ -359,9 +1368,35 @@ class DrugEffectPairsReportTests(unittest.TestCase):
 
         self.assertIn("Weakest Retained Mappings", html)
         self.assertLess(html.index("Low confidence term"), html.index("Higher confidence term"))
-        self.assertIn("mapping_basis", html)
+        self.assertNotIn("mapping_basis", html)
+        self.assertNotIn("supporting_sources", html)
 
-    def test_mapping_source_summary_table_includes_mdr_parent_fallback(self):
+    def test_render_worst_mappings_section_leaves_manual_parent_fallback_support_blank(self):
+        html = render_worst_mappings_section(
+            [
+                {
+                    "ingredient_name": "semaglutide",
+                    "effect_meddra_id": "10063829",
+                    "effect_name": "Device malfunction",
+                    "preferred_mapping_codes": "1156074004",
+                    "preferred_mapping_strings": "Device failure",
+                    "meddra_snomed_mapping_confidence": "low",
+                    "meddra_snomed_mapping_confidence_score": "0.32",
+                    "meddra_snomed_mapping_quality_rating": "4",
+                    "meddra_snomed_mapping_confidence_basis": "Manual broader MedDRA parent fallback to Device failure",
+                    "supporting_drug_rows": "131",
+                    "mdr_parent_snomed_code": "1156074004",
+                },
+            ],
+            "ingredient_name",
+            5,
+        )
+
+        self.assertIn("Device malfunction", html)
+        self.assertNotIn("MedDRA parent fallback suggestion</code>", html)
+        self.assertNotIn("supporting_sources", html)
+
+    def test_mapping_source_summary_table_excludes_mdr_parent_fallback(self):
         html = render_mapping_source_summary_table(
             {
                 "text_match_codes": 10,
@@ -386,8 +1421,9 @@ class DrugEffectPairsReportTests(unittest.TestCase):
             },
         )
 
-        self.assertIn("MedDRA parent fallback suggestions", html)
-        self.assertIn("<em>n/a</em>", html)
+        self.assertNotIn("MedDRA parent fallback suggestions", html)
+        self.assertIn("Total MedDRA concepts", html)
+        self.assertNotIn("<em>n/a</em>", html)
 
     def test_render_mapping_source_section_html_renders_snomed_broader_section(self):
         html = render_mapping_source_section_html(
@@ -494,7 +1530,7 @@ class DrugEffectPairsReportTests(unittest.TestCase):
             ],
         )
 
-        self.assertIn("How to interpret these buckets", html)
+        self.assertIn("How to interpret", html)
         self.assertIn("Product / medication-use event", html)
         self.assertIn("describes how a product was used", html)
         self.assertIn("Laboratory / result expression", html)
@@ -502,19 +1538,21 @@ class DrugEffectPairsReportTests(unittest.TestCase):
 
     def test_render_summary_metrics_table_includes_percentages(self):
         html = render_summary_metrics_table(
-            total_rows=5237,
-            preferred_rows=4324,
-            multiple_preferred_rows=18,
-            unmatched_rows=913,
+            total_concepts=3007,
+            preferred_concepts=2372,
+            multiple_preferred_concepts=11,
+            unmatched_concepts=635,
         )
 
-        self.assertIn("Share of total", html)
-        self.assertIn("4324", html)
-        self.assertIn("82.6%", html)
-        self.assertIn("18", html)
-        self.assertIn("0.3%", html)
-        self.assertIn("913", html)
-        self.assertIn("17.4%", html)
+        self.assertIn("Unique MedDRA concepts", html)
+        self.assertIn("Share of total concepts", html)
+        self.assertIn("2372", html)
+        self.assertIn("78.9%", html)
+        self.assertIn("11", html)
+        self.assertIn("0.4%", html)
+        self.assertIn("Concepts with multiple preferred mappings", html)
+        self.assertIn("635", html)
+        self.assertIn("21.1%", html)
 
     def test_render_unmatched_recovery_section_renders_policy_summary(self):
         import gzip
@@ -585,48 +1623,498 @@ class DrugEffectPairsReportTests(unittest.TestCase):
             "",
         )
 
-        self.assertIn("All Unmatched Pairs (2)", html)
+        self.assertIn("All Unmatched MedDRA Codes (2)", html)
         self.assertIn("semaglutide", html)
         self.assertIn("tirzepatide", html)
         self.assertIn("Alpha", html)
         self.assertIn("Beta", html)
+        self.assertIn("Unmatched pairs", html)
+        self.assertNotIn("Max pair FAERS cases", html)
+        self.assertNotIn("Max incidence / 1,000", html)
+        self.assertNotIn("Max relative to avg", html)
+        self.assertLess(html.index("Alpha"), html.index("Beta"))
+        self.assertNotIn("mapping_basis", html)
 
-    def test_render_unmatched_local_umls_section_shows_top_snomed_results(self):
-        from types import SimpleNamespace
-        import build_drug_effect_pairs_snomed_report as mod
+    def test_aggregate_unmatched_rows_by_meddra_collapses_multiple_pairs_into_one_row(self):
+        aggregated = aggregate_unmatched_rows_by_meddra(
+            [
+                {
+                    "ingredient_name": "semaglutide",
+                    "effect_meddra_id": "1001",
+                    "effect_name": "Alpha",
+                    "faers_case_count": "3",
+                    "max_incidence_per_1000": "1.25",
+                    "max_multiple_of_avg": "2.50",
+                },
+                {
+                    "ingredient_name": "tirzepatide",
+                    "effect_meddra_id": "1001",
+                    "effect_name": "Alpha",
+                    "faers_case_count": "5",
+                    "max_incidence_per_1000": "2.10",
+                    "max_multiple_of_avg": "1.40",
+                },
+            ],
+            "ingredient_name",
+            "",
+        )
 
-        original = mod.local_umls_top_snomed_candidates
-        try:
-            def fake_local_umls_top_snomed_candidates(*args, **kwargs):
-                return [
-                    {"code": "111", "name": "Candidate one"},
-                    {"code": "222", "name": "Candidate two"},
-                ]
+        self.assertEqual(len(aggregated), 1)
+        self.assertEqual(aggregated[0]["unmatched_pair_count"], "2")
+        self.assertEqual(aggregated[0]["faers_case_count"], "5")
+        self.assertEqual(aggregated[0]["ingredient_name"], "tirzepatide, semaglutide")
 
-            mod.local_umls_top_snomed_candidates = fake_local_umls_top_snomed_candidates
-            html = render_unmatched_local_umls_section_html(
+    def test_render_all_unmatched_pairs_section_renders_one_row_per_unmatched_meddra_code(self):
+        aggregated = aggregate_unmatched_rows_by_meddra(
+            [
+                {
+                    "ingredient_name": "semaglutide",
+                    "effect_meddra_id": "1001",
+                    "effect_name": "Alpha",
+                    "faers_case_count": "3",
+                    "max_incidence_per_1000": "1.25",
+                    "max_multiple_of_avg": "2.50",
+                },
+                {
+                    "ingredient_name": "tirzepatide",
+                    "effect_meddra_id": "1001",
+                    "effect_name": "Alpha",
+                    "faers_case_count": "5",
+                    "max_incidence_per_1000": "2.10",
+                    "max_multiple_of_avg": "1.40",
+                },
+            ],
+            "ingredient_name",
+            "",
+        )
+
+        html = render_all_unmatched_pairs_section_html(
+            aggregated,
+            "ingredient_name",
+            "",
+        )
+
+        self.assertIn("All Unmatched MedDRA Codes (1)", html)
+        self.assertEqual(
+            html.count(
+                "<tr><td><code>Alpha</code></td><td><code>1001</code></td><td><code>tirzepatide, semaglutide</code></td>"
+            ),
+            1,
+        )
+        self.assertIn(">2<", html)
+
+    def test_write_unmatched_choice_file_preserves_existing_selection_by_meddra_code(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            choice_path = Path(tmpdir) / "choices.tsv"
+            choice_path.write_text(
+                "\t".join(
+                    [
+                        "Drug",
+                        "effect_meddra_id",
+                        "effect_name",
+                        "unmatched_pair_count",
+                        "faers_case_count",
+                        "likely_reason_no_match",
+                        "selected_candidate_rank",
+                        "selected_candidate_code",
+                        "selected_candidate_name",
+                        "selection_notes",
+                    ]
+                )
+                + "\n"
+                + "\t".join(
+                    [
+                        "semaglutide, tirzepatide",
+                        "1001",
+                        "Alpha",
+                        "2",
+                        "5",
+                        "Lexical / representation gap",
+                        "2",
+                        "222",
+                        "Candidate B",
+                        "keep",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            write_unmatched_choice_file(
+                choice_path,
                 [
                     {
-                        "ingredient_name": "semaglutide",
+                        "ingredient_name": "tirzepatide, semaglutide",
                         "effect_meddra_id": "1001",
                         "effect_name": "Alpha",
+                        "unmatched_pair_count": "2",
+                        "faers_case_count": "5",
                     }
                 ],
                 "ingredient_name",
-                SimpleNamespace(
-                    local_umls_search_url="http://localhost:3000/api/search",
-                    local_umls_search_limit=25,
-                    local_umls_search_timeout=2.0,
-                ),
+                {
+                    ("1001", "Alpha"): [
+                        {"code": "111", "name": "Candidate A", "sources": ["lexical"]},
+                        {"code": "222", "name": "Candidate B", "sources": ["pubmedbert"]},
+                    ]
+                },
+            )
+
+            with choice_path.open("r", encoding="utf-8", newline="") as handle:
+                reader = csv.DictReader(handle, delimiter="\t")
+                rows = list(reader)
+                fieldnames = reader.fieldnames or []
+
+        self.assertEqual(fieldnames[0], "Drugs")
+        self.assertEqual(rows[0]["selected_candidate_code"], "222")
+        self.assertEqual(rows[0]["selected_candidate_name"], "Candidate B")
+        self.assertEqual(rows[0]["selection_notes"], "keep")
+
+    def test_render_all_unmatched_pairs_section_renders_plain_candidate_list(self):
+        import gzip
+        import build_drug_effect_pairs_snomed_report as mod
+        import pickle
+        import tempfile
+        from types import SimpleNamespace
+
+        original = mod.local_umls_top_snomed_candidates
+        with tempfile.NamedTemporaryFile(suffix=".pkl.gz") as tmp:
+            with gzip.open(tmp.name, "wb") as f:
+                pickle.dump(
+                    {
+                        "candidates": (
+                            {
+                                "c1": {
+                                    "code": "197501000000104",
+                                    "name": "Hearing disability",
+                                    "names": ["Hearing disability"],
+                                    "token_union": {"hearing", "disability"},
+                                },
+                                "c2": {
+                                    "code": "15188001",
+                                    "name": "Hearing disorder",
+                                    "names": ["Hearing disorder"],
+                                    "token_union": {"hearing", "disorder"},
+                                },
+                            },
+                            {"hearing": 1.0, "disability": 2.0, "disorder": 1.0},
+                            {"hearing": {"c1", "c2"}, "disability": {"c1"}, "disorder": {"c2"}},
+                        )
+                    },
+                    f,
+                )
+
+            try:
+                def fake_local_umls_top_snomed_candidates(*args, **kwargs):
+                    return [
+                        {"code": "888", "name": "Local candidate"},
+                        {"code": "197501000000104", "name": "Hearing disability"},
+                        {"code": "15188001", "name": "Hearing disorder"},
+                    ]
+
+                mod.local_umls_top_snomed_candidates = fake_local_umls_top_snomed_candidates
+                html = render_all_unmatched_pairs_section_html(
+                    [
+                        {
+                            "ingredient_name": "semaglutide",
+                            "effect_meddra_id": "10053194",
+                            "effect_name": "Hearing disability",
+                            "faers_case_count": "3",
+                            "max_incidence_per_1000": "1.25",
+                            "max_multiple_of_avg": "2.50",
+                            "meddra_snomed_mapping_confidence_basis": "No retained MedDRA-SNOMED mapping",
+                        }
+                    ],
+                    "ingredient_name",
+                    "",
+                    SimpleNamespace(candidate_cache=tmp.name),
+                    choice_file_name="choices.tsv",
+                )
+            finally:
+                mod.local_umls_top_snomed_candidates = original
+
+        self.assertIn("Top 5 SNOMED candidate names", html)
+        self.assertIn("<th>effect_name</th><th>effect_meddra_id</th><th>Drugs</th>", html)
+        self.assertNotIn("data-row-key=", html)
+        self.assertNotIn("Export JSON", html)
+        self.assertNotIn("Import JSON", html)
+        self.assertNotIn("type=\"checkbox\"", html)
+        self.assertNotIn("unmatched-choice-notes", html)
+        self.assertIn("Hearing disability", html)
+        self.assertIn("Local candidate", html)
+        self.assertIn("Hearing disorder", html)
+        self.assertLess(html.index("Hearing disability"), html.index("Local candidate"))
+        self.assertNotIn("choices.tsv", html)
+        self.assertNotIn("unmatched-choice-meta", html)
+        self.assertIn('https://uts.nlm.nih.gov/uts/umls/vocabulary/SNOMEDCT_US/', html)
+
+    def test_render_all_unmatched_pairs_section_renders_rewrite_eligible_candidates(self):
+        import build_drug_effect_pairs_snomed_report as mod
+        from types import SimpleNamespace
+
+        original = mod.local_umls_top_snomed_candidates
+        try:
+            def fake_local_umls_top_snomed_candidates(term, *args, **kwargs):
+                normalized = " ".join((term or "").split()).lower()
+                if normalized == "product use in unapproved indication":
+                    return [{"code": "111", "name": "Abnormal urinary product"}]
+                if normalized == "drug use for unapproved indication":
+                    return [{"code": "222", "name": "Drug use for unapproved indication"}]
+                return []
+
+            mod.local_umls_top_snomed_candidates = fake_local_umls_top_snomed_candidates
+            html = render_all_unmatched_pairs_section_html(
+                [
+                    {
+                        "ingredient_name": "semaglutide",
+                        "effect_meddra_id": "10076476",
+                        "effect_name": "Product use in unapproved indication",
+                        "faers_case_count": "3",
+                        "max_incidence_per_1000": "1.25",
+                        "max_multiple_of_avg": "2.50",
+                        "meddra_snomed_mapping_confidence_basis": "No retained MedDRA-SNOMED mapping",
+                    }
+                ],
+                "ingredient_name",
+                "",
+                SimpleNamespace(candidate_cache=""),
+                choice_file_name="choices.tsv",
             )
         finally:
             mod.local_umls_top_snomed_candidates = original
 
-        self.assertIn("Local UMLS SNOMED Results For Unmatched Pairs", html)
-        self.assertIn("Candidate one", html)
-        self.assertIn("Candidate two", html)
-        self.assertIn("ok", html)
+        self.assertIn("Abnormal urinary product", html)
 
+    def test_render_all_unmatched_pairs_section_can_promote_pubmedbert_winner(self):
+        import gzip
+        import build_drug_effect_pairs_snomed_report as mod
+        import pickle
+        import tempfile
+        from types import SimpleNamespace
+
+        original_local = mod.local_umls_top_snomed_candidates
+        original_available = mod.pubmedbert_available
+        original_rerank = mod.rerank_candidate_specs_with_pubmedbert
+        with tempfile.NamedTemporaryFile(suffix=".pkl.gz") as tmp:
+            with gzip.open(tmp.name, "wb") as f:
+                pickle.dump(
+                    {
+                        "candidates": (
+                            {
+                                "c1": {
+                                    "code": "197501000000104",
+                                    "name": "Hearing disability",
+                                    "names": ["Hearing disability"],
+                                    "token_union": {"hearing", "disability"},
+                                },
+                                "c2": {
+                                    "code": "15188001",
+                                    "name": "Hearing disorder",
+                                    "names": ["Hearing disorder"],
+                                    "token_union": {"hearing", "disorder"},
+                                },
+                            },
+                            {"hearing": 1.0, "disability": 2.0, "disorder": 1.0},
+                            {"hearing": {"c1", "c2"}, "disability": {"c1"}, "disorder": {"c2"}},
+                        )
+                    },
+                    f,
+                )
+
+            try:
+                def fake_local_umls_top_snomed_candidates(*args, **kwargs):
+                    return [
+                        {"code": "888", "name": "Local candidate"},
+                        {"code": "197501000000104", "name": "Hearing disability"},
+                        {"code": "15188001", "name": "Hearing disorder"},
+                    ]
+
+                mod.local_umls_top_snomed_candidates = fake_local_umls_top_snomed_candidates
+                mod.pubmedbert_available = lambda *args, **kwargs: True
+                mod.rerank_candidate_specs_with_pubmedbert = lambda *args, **kwargs: {
+                    0: {
+                        "code": "15188001",
+                        "name": "Hearing disorder",
+                        "semantic_score": 0.97,
+                        "combined_score": 0.91,
+                        "semantic_model_names": ["sapbert", "pubmedbert"],
+                    }
+                }
+                html = render_all_unmatched_pairs_section_html(
+                    [
+                        {
+                            "ingredient_name": "semaglutide",
+                            "effect_meddra_id": "10053194",
+                            "effect_name": "Hearing disability",
+                            "faers_case_count": "3",
+                            "max_incidence_per_1000": "1.25",
+                            "max_multiple_of_avg": "2.50",
+                            "meddra_snomed_mapping_confidence_basis": "No retained MedDRA-SNOMED mapping",
+                        }
+                    ],
+                    "ingredient_name",
+                    "",
+                    SimpleNamespace(
+                        candidate_cache=tmp.name,
+                        unmatched_candidate_reranker="pubmedbert",
+                        pubmedbert_python="/tmp/python",
+                        pubmedbert_model="/tmp/model",
+                        unmatched_pubmedbert_candidate_limit=5,
+                    ),
+                    choice_file_name="choices.tsv",
+                )
+            finally:
+                mod.local_umls_top_snomed_candidates = original_local
+                mod.pubmedbert_available = original_available
+                mod.rerank_candidate_specs_with_pubmedbert = original_rerank
+
+        self.assertLess(html.index("Hearing disorder"), html.rindex("Hearing disability"))
+
+    def test_render_all_unmatched_pairs_section_can_promote_pubmedbert_winner_outside_top_ten(self):
+        import build_drug_effect_pairs_snomed_report as mod
+        from types import SimpleNamespace
+
+        original_local = mod.local_umls_top_snomed_candidates
+        original_available = mod.pubmedbert_available
+        original_rerank = mod.rerank_candidate_specs_with_pubmedbert
+        try:
+            def fake_local_umls_top_snomed_candidates(*args, **kwargs):
+                return [
+                    {"code": f"c{index:02d}", "name": f"Hearing candidate {index:02d}"}
+                    for index in range(1, 13)
+                ]
+
+            mod.local_umls_top_snomed_candidates = fake_local_umls_top_snomed_candidates
+            mod.pubmedbert_available = lambda *args, **kwargs: True
+            mod.rerank_candidate_specs_with_pubmedbert = lambda *args, **kwargs: {
+                0: {
+                    "code": "c11",
+                    "name": "Hearing candidate 11",
+                    "semantic_score": 0.98,
+                    "combined_score": 0.94,
+                    "semantic_model_names": ["sapbert", "pubmedbert"],
+                }
+            }
+            html = render_all_unmatched_pairs_section_html(
+                [
+                    {
+                        "ingredient_name": "semaglutide",
+                        "effect_meddra_id": "10053194",
+                        "effect_name": "Hearing disability",
+                        "faers_case_count": "3",
+                        "max_incidence_per_1000": "1.25",
+                        "max_multiple_of_avg": "2.50",
+                        "meddra_snomed_mapping_confidence_basis": "No retained MedDRA-SNOMED mapping",
+                    }
+                ],
+                "ingredient_name",
+                "",
+                SimpleNamespace(
+                    candidate_cache="",
+                    unmatched_candidate_reranker="pubmedbert",
+                    pubmedbert_python="/tmp/python",
+                    pubmedbert_model="/tmp/model",
+                    unmatched_pubmedbert_candidate_limit=12,
+                ),
+                choice_file_name="choices.tsv",
+            )
+        finally:
+            mod.local_umls_top_snomed_candidates = original_local
+            mod.pubmedbert_available = original_available
+            mod.rerank_candidate_specs_with_pubmedbert = original_rerank
+
+        self.assertIn("Hearing candidate 11", html)
+        self.assertNotIn("combined 0.940", html)
+        self.assertLess(html.index("Hearing candidate 11"), html.index("Hearing candidate 01"))
+
+    def test_render_all_unmatched_pairs_section_can_build_candidates_from_mrconso(self):
+        from types import SimpleNamespace
+
+        def mrconso_row(cui, sab, tty, code, term, suppress="N"):
+            row = [""] * 18
+            row[0] = cui
+            row[1] = "ENG"
+            row[11] = sab
+            row[12] = tty
+            row[13] = code
+            row[14] = term
+            row[16] = suppress
+            return "|".join(row)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmpdir_path = Path(tmpdir)
+            candidate_cache = tmpdir_path / "snomed_candidates.pkl.gz"
+            mrconso_path = tmpdir_path / "MRCONSO.RRF"
+            mrconso_path.write_text(
+                "\n".join(
+                    [
+                        mrconso_row("C1", "SNOMEDCT_US", "PT", "12345", "Injection site discharge"),
+                        mrconso_row("C1", "SNOMEDCT_US", "FN", "12345", "Injection site discharge (finding)"),
+                        mrconso_row("C2", "SNOMEDCT_US", "PT", "99999", "Hearing disability"),
+                    ]
+                )
+                + "\n",
+                encoding="latin-1",
+            )
+
+            html = render_all_unmatched_pairs_section_html(
+                [
+                    {
+                        "ingredient_name": "semaglutide",
+                        "effect_meddra_id": "10065600",
+                        "effect_name": "Injection site discharge",
+                        "faers_case_count": "158",
+                        "max_incidence_per_1000": "11.1",
+                        "max_multiple_of_avg": "2.20",
+                        "meddra_snomed_mapping_confidence_basis": "No retained MedDRA-SNOMED mapping",
+                    }
+                ],
+                "ingredient_name",
+                "",
+                SimpleNamespace(
+                    candidate_cache=str(candidate_cache),
+                    mrconso=str(mrconso_path),
+                    unmatched_candidate_reranker="off",
+                ),
+                choice_file_name="choices.tsv",
+            )
+
+        self.assertIn("Injection site discharge", html)
+        self.assertIn("12345", html)
+
+    def test_render_combined_mapping_examples_table_includes_retained_mdr_parent_rows(self):
+        fallback_row = {
+            "ingredient_name": "semaglutide",
+            "effect_meddra_id": "10063829",
+            "effect_name": "Device malfunction",
+            "preferred_mapping_codes": "1156074004",
+            "preferred_mapping_strings": "Device failure",
+            "mdr_parent_snomed_code": "1156074004",
+            "mdr_parent_snomed_string": "Device failure",
+            "meddra_snomed_mapping_confidence_basis": "Manual broader MedDRA parent fallback to Device failure",
+            "meddra_snomed_mapping_quality_rating": "7",
+        }
+
+        html = render_combined_mapping_examples_table(
+            {
+                "text_match_codes": [],
+                "umls_api_codes": [],
+                "meddra_map_codes": [],
+                "snomed_map_codes": [],
+                "snomed_broader_codes": [],
+                "ohdsi_codes": [],
+                "pubmedbert_codes": [],
+                "mdr_parent_fallback": [],
+            },
+            [fallback_row],
+            5,
+            "ingredient_name",
+            "",
+        )
+
+        self.assertIn("Device malfunction", html)
+        self.assertIn("Device failure", html)
+        self.assertIn("MedDRA parent fallback suggestion only", html)
 
 if __name__ == "__main__":
     unittest.main()
