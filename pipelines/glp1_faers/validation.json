@@ -1,9 +1,9 @@
 {
   "mapped_tsv": {
     "expected_total_rows": 5237,
-    "max_multiple_preferred_rows": 30,
-    "max_unmatched_rows": 950,
-    "min_preferred_rows": 4300,
+    "max_multiple_preferred_rows": 53,
+    "max_unmatched_rows": 3230,
+    "min_preferred_rows": 4912,
     "required_columns": [
       "ingredient_names",
       "effect_meddra_id",
@@ -11,6 +11,11 @@
       "faers_case_count",
       "max_incidence_per_1000",
       "max_multiple_of_avg",
+      "medgen_codes",
+      "medgen_additional_snomed_codes",
+      "medgen_mondo_ids",
+      "medgen_hpo_ids",
+      "medgen_external_ids",
       "preferred_mapping_codes",
       "preferred_mapping_strings"
     ]

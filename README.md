@@ -27,10 +27,12 @@ The repo surface now keeps these report artifacts front-and-center:
 
 - [`outputs/reports/faers_glp1_report.html`](/Users/andersondm2/faers/outputs/reports/faers_glp1_report.html)
 - [`outputs/reports/faers_glp1_report_mdr_parent.html`](/Users/andersondm2/faers/outputs/reports/faers_glp1_report_mdr_parent.html)
+- [`outputs/reports/faers_glp1_2018q1_2026q1_report_min5_path_provenance_report.html`](/Users/andersondm2/faers/outputs/reports/faers_glp1_2018q1_2026q1_report_min5_path_provenance_report.html)
 - [`outputs/reports/drug_label_glp-1_reactions_indications.html`](/Users/andersondm2/faers/outputs/reports/drug_label_glp-1_reactions_indications.html)
 - [`outputs/reviews/drug_label_glp-1_reactions_indications.csv`](/Users/andersondm2/faers/outputs/reviews/drug_label_glp-1_reactions_indications.csv)
 - [`outputs/tables/faers_glp1_report_mapped.csv`](/Users/andersondm2/faers/outputs/tables/faers_glp1_report_mapped.csv)
 - [`outputs/tables/faers_glp1_report_mapped_derivative.csv`](/Users/andersondm2/faers/outputs/tables/faers_glp1_report_mapped_derivative.csv)
+- [`outputs/reports/faers_glp1_2018q1_2026q1_report_min5_path_provenance_paths.csv`](/Users/andersondm2/faers/outputs/reports/faers_glp1_2018q1_2026q1_report_min5_path_provenance_paths.csv)
 - [`data/reference/glp1_target_drugs.csv`](/Users/andersondm2/faers/data/reference/glp1_target_drugs.csv)
 
 ## Pipeline Layout

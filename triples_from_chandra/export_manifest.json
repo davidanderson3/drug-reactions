@@ -1,0 +1,27 @@
+{
+  "timestamp": "2026-05-29T11:57:03.038522+00:00",
+  "knowledge_source": "dailymed",
+  "input_dir": "/home/chandrakola/development/NLM/kg/real-kg/subprojects/concept-align/application/kg-data/normalized_entity_alignment/dailymed",
+  "files_processed": 27,
+  "files_errored": 0,
+  "nodes_written": 197,
+  "orphan_nodes_removed": 2,
+  "edges_written": 1388,
+  "merged_edges": 747,
+  "drug_class_nodes": 6,
+  "drug_class_edges": 15,
+  "quality_gate_enabled": true,
+  "quality_rejected_edges": 17,
+  "quality_rejection_reasons": {
+    "self_loop": 17
+  },
+  "unmapped_predicates": [],
+  "unmapped_categories": [],
+  "skipped_triples": 21,
+  "rejected_triples_count": 8,
+  "assertion_sources": [
+    "dailymed_metadata",
+    "fda_pharmclass_spl",
+    "llm_gemini:gemini-3.1-pro-preview"
+  ]
+}

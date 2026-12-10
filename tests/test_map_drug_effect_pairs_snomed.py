@@ -8,6 +8,8 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from map_drug_effect_pairs_snomed import (  # noqa: E402
     DEFAULT_PUBMEDBERT_THRESHOLD,
+    automatic_guardrail_flags,
+    automatic_mapping_decision,
     canonical_standard_snomed_code,
     collect_codes_for_term,
     derived_text_lookup_cache_path,
@@ -16,16 +18,56 @@ from map_drug_effect_pairs_snomed import (  # noqa: E402
     local_umls_codes_for_effect_name,
     load_snomed_metadata,
     lookup_map_backed_codes,
+    review_decision,
     manual_direct_meddra_map_alias,
     manual_meddra_parent_fallback,
     manual_preferred_snomed_override,
+    mapping_confidence,
     mapping_quality_rating_from_score,
     normalize_snomed_by_cui_entries,
+    prepare_manual_review_map,
     retained_pubmedbert_codes,
+    select_preferred_codes,
+    umls_snomed_name_by_code,
 )
+from _faers_manual_review import load_manual_review_map_cached  # noqa: E402
+from snomed_combined_coverage import preferred_mapping_codes  # noqa: E402
 
 
 class MapDrugEffectPairsSnomedTests(unittest.TestCase):
+    def test_medgen_can_supply_preferred_code_when_higher_priority_sources_are_empty(self):
+        preferred = select_preferred_codes(
+            "Example disorder",
+            {
+                "cui": set(),
+                "string": set(),
+                "meddra_map": set(),
+                "snomed_map": set(),
+                "ohdsi": set(),
+                "medgen": {"12345"},
+                "mondo": set(),
+                "umls_api": set(),
+            },
+            {"12345": (("Example disorder", "preferred"),)},
+        )
+
+        self.assertEqual(preferred, {"12345"})
+
+    def test_medgen_confidence_basis_only_uses_sources_supporting_selected_code(self):
+        confidence, score, basis = mapping_confidence(
+            {"12345"},
+            {
+                "string": {"99999"},
+                "medgen": {"12345"},
+            },
+            False,
+            None,
+        )
+
+        self.assertEqual(confidence, "high")
+        self.assertEqual(score, "0.91")
+        self.assertEqual(basis, "NCBI MedGen exact CUI mapping; single preferred code retained")
+
     def test_pubmedbert_retains_only_high_confidence_non_novel_winner(self):
         retained = retained_pubmedbert_codes(
             preferred_codes={"111", "222"},
@@ -58,6 +100,73 @@ class MapDrugEffectPairsSnomedTests(unittest.TestCase):
         self.assertEqual(mapping_quality_rating_from_score("0.68"), "7")
         self.assertEqual(mapping_quality_rating_from_score("0.32"), "4")
         self.assertEqual(mapping_quality_rating_from_score("0.00"), "1")
+
+    def test_review_decision_blocks_reviewed_no_map(self):
+        decision = review_decision(
+            {
+                "target_vocab": "SNOMEDCT",
+                "target_code": "",
+                "equivalency": "No Map",
+            }
+        )
+
+        self.assertEqual(decision, ("manual_review_no_map", "SNOMEDCT", set(), "none", "0.00"))
+
+    def test_review_decision_blocks_wrong_target_vocabulary(self):
+        decision = review_decision(
+            {
+                "target_vocab": "LOINC",
+                "target_code": "1234-5",
+                "equivalency": "Equivalent",
+            }
+        )
+
+        self.assertEqual(decision, ("manual_review_wrong_vocabulary", "LOINC", set(), "none", "0.00"))
+
+    def test_automatic_guardrails_warn_for_lab_qualitative_terms_without_blocking_snomed(self):
+        self.assertIn(
+            "complex_pipe_source",
+            automatic_guardrail_flags("Abdominal wall neoplasm | Peritoneal neoplasm"),
+        )
+        self.assertIn(
+            "lab_qualitative_result_context",
+            automatic_guardrail_flags("Liver function test decreased"),
+        )
+        self.assertEqual(
+            automatic_mapping_decision({"111"}, ["lab_qualitative_result_context"]),
+            "accepted_automatic_with_warnings",
+        )
+
+    def test_umls_meddra_same_cui_codes_take_precedence(self):
+        preferred = select_preferred_codes(
+            "Malignant neoplasm progression",
+            {
+                "cui": set(),
+                "string": set(),
+                "meddra_map": {"999"},
+                "snomed_map": set(),
+                "ohdsi": set(),
+                "mondo": set(),
+                "umls_api": set(),
+            },
+            {
+                "1371415000": (("Malignant neoplasm progression", "preferred"),),
+                "999": (("Unrelated map", "preferred"),),
+            },
+            {"1371415000"},
+        )
+
+        self.assertEqual(preferred, {"1371415000"})
+
+    def test_preferred_mapping_codes_can_use_single_mondo_source(self):
+        preferred = preferred_mapping_codes(
+            "Example disease",
+            {"mondo": {"12345"}},
+            {"12345": (("Example disorder", "preferred"),)},
+            {"12345": {"standard_concept": "S", "invalid_reason": ""}},
+        )
+
+        self.assertEqual(preferred, {"12345"})
 
     def test_local_umls_codes_require_candidate_name_match(self):
         import map_drug_effect_pairs_snomed as mod
@@ -282,7 +391,69 @@ class MapDrugEffectPairsSnomedTests(unittest.TestCase):
         )
         self.assertEqual(manual_preferred_snomed_override("10049238", "Food aversion"), "")
 
-    def test_load_snomed_metadata_filters_nonstandard_and_invalid_codes(self):
+    def test_manual_review_map_prefers_review_csv_over_workbook(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmpdir:
+            manual_map = load_manual_review_map_cached(cache_path=Path(tmpdir) / "manual.pkl.gz")
+
+        self.assertEqual(manual_map["10048222"]["manual_target_code"], "52475004")
+        self.assertEqual(manual_map["10048222"]["manual_source_kind"], "review")
+        self.assertEqual(manual_map["10048710"]["manual_target_code"], "61486003")
+        self.assertEqual(manual_map["10048710"]["manual_source_kind"], "review")
+        self.assertEqual(manual_map["10074904"]["manual_target_code"], "448152000")
+        self.assertEqual(manual_map["10074904"]["manual_source_kind"], "workbook")
+        self.assertTrue(manual_map["10061344"]["manual_no_map"])
+        self.assertEqual(manual_map["10061344"]["manual_target_code"], "")
+
+    def test_manual_review_map_identifies_reviewed_sctids_as_snomed(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmpdir:
+            manual_map = load_manual_review_map_cached(cache_path=Path(tmpdir) / "manual.pkl.gz")
+
+        self.assertIn("10005635", manual_map)
+        self.assertEqual(manual_map["10005635"]["manual_target_vocab"], "SNOMEDCT")
+        self.assertEqual(manual_map["10005635"]["manual_target_code"], "7501002")
+        self.assertEqual(manual_map["10005906"]["manual_target_vocab"], "SNOMEDCT")
+        self.assertEqual(manual_map["10020061"]["manual_target_vocab"], "SNOMEDCT")
+        self.assertEqual(manual_map["10077677"]["manual_target_vocab"], "SNOMEDCT")
+        self.assertEqual(manual_map["10005635"]["manual_source_kind"], "review")
+
+    def test_prepare_manual_review_map_uses_umls_but_preserves_reviewed_unlisted_sctid(self):
+        umls_names = umls_snomed_name_by_code(
+            {
+                "C1": [
+                    {"code": "111", "tty": "FN", "str": "Alpha finding (finding)"},
+                    {"code": "111", "tty": "PT", "str": "Alpha finding"},
+                ]
+            }
+        )
+        name_by_code = {}
+        prepared = prepare_manual_review_map(
+            {
+                "1001": {
+                    "manual_target_vocab": "SNOMEDCT",
+                    "manual_target_code": "111",
+                    "manual_target_name": "",
+                },
+                "1002": {
+                    "manual_target_vocab": "SNOMEDCT",
+                    "manual_target_code": "999",
+                    "manual_target_name": "Reviewed new concept",
+                },
+            },
+            umls_names,
+            name_by_code,
+        )
+
+        self.assertTrue(prepared["1001"]["manual_target_in_umls"])
+        self.assertFalse(prepared["1002"]["manual_target_in_umls"])
+        self.assertEqual(prepared["1002"]["manual_target_code"], "999")
+        self.assertEqual(name_by_code["111"], "Alpha finding")
+        self.assertEqual(name_by_code["999"], "Reviewed new concept")
+
+    def test_load_snomed_metadata_uses_umls_identity_not_ohdsi_standard_status(self):
         name_by_code, lexical_forms_by_code, known_snomed_codes = load_snomed_metadata(
             {
                 "C1": [
@@ -310,11 +481,11 @@ class MapDrugEffectPairsSnomedTests(unittest.TestCase):
             },
         )
 
-        self.assertEqual(known_snomed_codes, {"111"})
+        self.assertEqual(known_snomed_codes, {"111", "222", "333"})
         self.assertEqual(name_by_code["111"], "Active preferred")
         self.assertIn(("Active preferred", "preferred"), lexical_forms_by_code["111"])
-        self.assertNotIn("222", name_by_code)
-        self.assertNotIn("333", name_by_code)
+        self.assertEqual(name_by_code["222"], "Deprecated name")
+        self.assertEqual(name_by_code["333"], "Nonstandard name")
 
     def test_canonical_standard_snomed_code_promotes_deprecated_match(self):
         self.assertEqual(

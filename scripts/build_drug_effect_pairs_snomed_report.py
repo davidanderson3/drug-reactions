@@ -34,6 +34,7 @@ from _pubmedbert_semantic import (
 )
 from _local_umls_search import (
     DEFAULT_LOCAL_UMLS_SEARCH_URL,
+    build_local_umls_search_url,
     candidate_name_matches_term,
     local_umls_top_snomed_candidates,
 )
@@ -61,10 +62,12 @@ MANUAL_UNMATCHED_SECTION_PATH = repo_path(
     "drug_effect_pairs_unmatched_examples_section.html",
 )
 DIRECT_SOURCE_COLUMNS = [
+    "manual_review",
     "text_match_codes",
     "umls_api_codes",
     "meddra_map_codes",
     "snomed_map_codes",
+    "medgen_codes",
     "snomed_broader_codes",
     "ohdsi_codes",
     "pubmedbert_codes",
@@ -75,16 +78,23 @@ SOURCE_SPECIFIC_EXAMPLE_KEYS = [
 ]
 MDR_PARENT_CONFIDENCE_BUCKETS = ["low", "medium", "high"]
 MAPPING_SOURCE_COLUMNS = [
+    ("manual_review", "Manual review"),
     ("text_match_codes", "UMLS/String text match"),
     ("umls_api_codes", "Local UMLS search"),
     ("meddra_map_codes", "MedDRA->SNOMED map"),
     ("snomed_map_codes", "SNOMED->MedDRA map"),
+    ("medgen_codes", "NCBI MedGen exact CUI mapping"),
+    ("mondo", "MONDO exact xref"),
     ("snomed_broader_codes", "SNOMED broader concept fallback"),
     ("ohdsi_codes", "OHDSI"),
     ("pubmedbert_codes", "PubMedBERT disambiguation"),
 ]
 SUMMARY_MAPPING_SOURCE_COLUMNS = [
-    *MAPPING_SOURCE_COLUMNS,
+    *(
+        source
+        for source in MAPPING_SOURCE_COLUMNS
+        if source[0] not in {"snomed_broader_codes", "ohdsi_codes"}
+    ),
 ]
 REPORT_SECTION_COLUMNS = [
     *MAPPING_SOURCE_COLUMNS,
@@ -99,8 +109,16 @@ BREAKDOWN_COLUMNS = [
     ("unmatched", "Unmatched"),
 ]
 MAPPING_SOURCE_DEFINITIONS = {
+    "manual_review": (
+        "Aggregated drug-effect pairs whose preferred SNOMED mapping came from manual review via the mapping "
+        "workbook and review override CSV, and was accepted as the retained mapping."
+    ),
     "meddra_map_codes": "Aggregated drug-effect pairs covered by the MedDRA-to-SNOMED mapping source.",
     "snomed_map_codes": "Aggregated drug-effect pairs covered by the reverse SNOMED-to-MedDRA mapping source.",
+    "medgen_codes": (
+        "Aggregated drug-effect pairs where NCBI's MedGenIDMappings report links the MedDRA UMLS CUI to an "
+        "active SNOMEDCT_US identifier. MONDO, HPO, and MedGen UID bridge identifiers are retained as provenance."
+    ),
     "ohdsi_codes": "Aggregated drug-effect pairs covered by the OHDSI vocabulary mapping source.",
     "umls_api_codes": (
         "Aggregated drug-effect pairs where the local UMLS search service at localhost:3000 contributed up to the "
@@ -118,6 +136,10 @@ MAPPING_SOURCE_DEFINITIONS = {
         "Aggregated drug-effect pairs with a text-derived mapping signal from the effect name. In this report, "
         "UMLS CUI synonymy and normalized string matching are combined because they currently "
         "cover the same pairs in the generated mapped output."
+    ),
+    "mondo": (
+        "Aggregated drug-effect pairs whose retained mapping includes an exact MONDO xref code. "
+        "Broader MONDO/HPO bridge-path coverage is summarized separately in the bridge coverage section."
     ),
     "mdr_parent_fallback": (
         "Aggregated drug-effect pairs where no preferred mapping was retained and the pipeline emitted a fallback "
@@ -478,6 +500,15 @@ def parse_args():
         help="How to render the top drug summary section.",
     )
     parser.add_argument(
+        "--report-mode",
+        choices=("full", "bridge-overview"),
+        default="full",
+        help=(
+            "Report layout to render. Use 'bridge-overview' for the minimal min-5 report that keeps only "
+            "the mapping-source summary and MONDO/HPO bridge coverage sections."
+        ),
+    )
+    parser.add_argument(
         "--reference-counts",
         default="",
         help="Optional current reference CSV used to override displayed product/label counts per ingredient.",
@@ -615,6 +646,21 @@ def parse_args():
         default=UNMATCHED_MDR_PARENT_MIN_SCORE,
         help="Minimum MedDRA parent fallback score required before adding a broader-parent candidate to the unmatched shortlist.",
     )
+    parser.add_argument(
+        "--disable-mdr-parent-fallback",
+        action="store_true",
+        help="Do not generate MedDRA-parent candidates, threshold analysis, or a parent-fallback sidecar report.",
+    )
+    parser.add_argument(
+        "--bridge-meddra-paths",
+        default="",
+        help="Optional MedDRA MONDO bridge-path CSV used to summarize MONDO and HPO coverage in the report.",
+    )
+    parser.add_argument(
+        "--bridge-snomed-paths",
+        default="",
+        help="Optional SNOMED MONDO bridge-path CSV used to summarize MONDO and HPO coverage in the report.",
+    )
     return parser.parse_args()
 
 
@@ -634,8 +680,12 @@ def matched_report_intro_html(args):
         (
             "<p><strong>Scope note:</strong> this report keeps only <code>role_cod = PS</code> primary-suspect rows. "
             "Secondary-suspect, concomitant, and interacting rows are excluded to keep a tighter drug-event attribution "
-            "signal. Preferred SNOMED mappings are then assigned from the direct mapping sources shown below, with "
-            "MedDRA parent fallback retained separately only when no direct mapping is kept.</p>"
+            "signal. Preferred SNOMED mappings are then assigned from the direct mapping sources shown below."
+            + (
+                "</p>"
+                if getattr(args, "disable_mdr_parent_fallback", False)
+                else " MedDRA parent fallback is retained separately only when no direct mapping is kept.</p>"
+            )
         ),
     ]
 
@@ -657,6 +707,34 @@ def escape(value):
 def progress_log(message):
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     print(f"[progress {timestamp}] {message}", file=sys.stderr, flush=True)
+
+
+def require_local_umls_search_available(search_url, timeout_seconds):
+    probe_url = build_local_umls_search_url(
+        "pain",
+        search_url=search_url,
+        limit=1,
+        fuzzy=True,
+        include_definitions=False,
+    )
+    try:
+        with urlopen(probe_url, timeout=timeout_seconds) as response:
+            response.read(1)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Local UMLS search is unavailable at {search_url}: {exc}"
+        ) from exc
+
+
+def require_pubmedbert_available(args):
+    python_path = getattr(args, "pubmedbert_python", "") or ""
+    model_path = getattr(args, "pubmedbert_model", "") or ""
+    if pubmedbert_available(python_path, model_path):
+        return
+    raise RuntimeError(
+        "PubMedBERT is unavailable for unmatched-candidate reranking. "
+        f"python={python_path!r}, model={model_path!r}"
+    )
 
 
 def format_value(value, fallback="(blank)"):
@@ -724,6 +802,15 @@ def preferred_mapping_count(row):
     return len(parse_code_list(row.get("preferred_mapping_codes")))
 
 
+def row_has_manual_review_disposition(row):
+    decision = (row.get("mapping_decision") or "").strip()
+    return decision == "accepted_manual_review" or decision.startswith("manual_review_")
+
+
+def row_is_unmatched(row):
+    return not has_value(row, "preferred_mapping_codes") and not row_has_manual_review_disposition(row)
+
+
 def row_has_any_mapping_signal(row):
     return any(row_matches_mapping_source(row, source_key) for source_key, _label in REPORT_SECTION_COLUMNS)
 
@@ -750,6 +837,10 @@ def row_uses_manual_parent_fallback_retained_mapping(row):
 
 
 def row_matches_mapping_source(row, source_key):
+    if source_key == "manual_review":
+        return has_value(row, "preferred_mapping_codes") and (
+            (row.get("mapping_decision") or "").strip() == "accepted_manual_review"
+        )
     if source_key == "text_match_codes":
         if row_uses_manual_parent_fallback_retained_mapping(row):
             return False
@@ -762,6 +853,8 @@ def row_matches_mapping_source(row, source_key):
             and (row.get("pubmedbert_codes") or "").strip()
             == (row.get("preferred_mapping_codes") or "").strip()
         )
+    if source_key == "mondo":
+        return has_value(row, "mondo_codes")
     if source_key in DIRECT_SOURCE_COLUMNS:
         if row_uses_manual_parent_fallback_retained_mapping(row):
             return False
@@ -876,6 +969,8 @@ def source_support_summary(row, include_manual_parent_fallback=True):
     if row_uses_manual_parent_fallback_retained_mapping(row):
         return "MedDRA parent fallback suggestion" if include_manual_parent_fallback else ""
     labels = []
+    if (row.get("mapping_decision") or "").strip() == "accepted_manual_review":
+        labels.append("Manual review")
     for source_key, label in MAPPING_SOURCE_COLUMNS:
         if source_key not in DIRECT_SOURCE_COLUMNS:
             continue
@@ -927,7 +1022,7 @@ def apply_local_umls_only_confidence_floor(rows, min_score):
     except (TypeError, ValueError):
         threshold = 0.0
     if threshold <= 0.0:
-        threshold = 0.0
+        return list(rows), 0, 0
 
     adjusted_rows = []
     adjusted_concepts = set()
@@ -965,7 +1060,7 @@ def apply_local_umls_only_confidence_floor(rows, min_score):
         adjusted_rows.append(row)
 
     return adjusted_rows, adjusted_row_count, len(
-        {concept_key for concept_key in adjusted_concepts if concept_key != ("", "")}
+        {concept_key for concept_key in adjusted_concepts if concept_key}
     )
 
 
@@ -2306,6 +2401,22 @@ def mdr_parent_example_cells(row, ingredient_column, evidence_column):
 
 def mapping_source_example_headers(source_key, ingredient_column, evidence_column):
     section_headers = []
+    if source_key == "manual_review":
+        headers = [
+            *([ingredient_column_header(ingredient_column)] if ingredient_column else []),
+            *section_headers,
+            "effect_meddra_id",
+            "effect_name",
+            "preferred_mapping_codes",
+            "preferred_mapping_strings",
+            "mapping_confidence",
+            "mapping_confidence_score",
+            "mapping_quality_rating",
+            "supporting_sources",
+        ]
+        if evidence_column:
+            headers.append(evidence_column)
+        return headers
     if source_key == "text_match_codes":
         headers = [
             *( [ingredient_column_header(ingredient_column)] if ingredient_column else [] ),
@@ -2321,10 +2432,30 @@ def mapping_source_example_headers(source_key, ingredient_column, evidence_colum
         if evidence_column:
             headers.append(evidence_column)
         return headers
+    if source_key == "mondo":
+        headers = [
+            *([ingredient_column_header(ingredient_column)] if ingredient_column else []),
+            *section_headers,
+            "effect_meddra_id",
+            "effect_name",
+            "mondo_codes",
+            "mondo_strings",
+            "mondo_ids",
+            "mondo_names",
+            "mondo_mapping_sources",
+            "mondo_mapping_match_ids",
+            "preferred_mapping_codes",
+            "preferred_mapping_strings",
+            "mapping_quality_rating",
+        ]
+        if evidence_column:
+            headers.append(evidence_column)
+        return headers
     if source_key in {
         "umls_api_codes",
         "meddra_map_codes",
         "snomed_map_codes",
+        "medgen_codes",
         "snomed_broader_codes",
         "ohdsi_codes",
         "pubmedbert_codes",
@@ -2381,6 +2512,25 @@ def mapping_source_example_headers(source_key, ingredient_column, evidence_colum
 def mapping_source_example_cells(row, source_key, ingredient_column, evidence_column):
     if source_key == "mdr_parent_fallback":
         return mdr_parent_example_cells(row, ingredient_column, evidence_column)
+    if source_key == "manual_review":
+        cells = []
+        if ingredient_column:
+            cells.append(format_value(row.get(ingredient_column)))
+        cells.extend(
+            [
+                format_value(row.get("effect_meddra_id")),
+                format_value(row.get("effect_name")),
+                format_value(row.get("preferred_mapping_codes")),
+                format_value(row.get("preferred_mapping_strings")),
+                format_value(row.get("meddra_snomed_mapping_confidence")),
+                format_value(row.get("meddra_snomed_mapping_confidence_score")),
+                format_value(mapping_quality_rating_value(row)),
+                format_value(source_support_summary(row)),
+            ]
+        )
+        if evidence_column:
+            cells.append(format_value(row.get(evidence_column)))
+        return cells
     if source_key == "text_match_codes":
         cells = []
         if ingredient_column:
@@ -2399,10 +2549,33 @@ def mapping_source_example_cells(row, source_key, ingredient_column, evidence_co
         if evidence_column:
             cells.append(format_value(row.get(evidence_column)))
         return cells
+    if source_key == "mondo":
+        cells = []
+        if ingredient_column:
+            cells.append(format_value(row.get(ingredient_column)))
+        cells.extend(
+            [
+                format_value(row.get("effect_meddra_id")),
+                format_value(row.get("effect_name")),
+                format_value(row.get("mondo_codes")),
+                format_value(row.get("mondo_strings")),
+                format_value(row.get("mondo_ids")),
+                format_value(row.get("mondo_names")),
+                format_value(row.get("mondo_mapping_sources")),
+                format_value(row.get("mondo_mapping_match_ids")),
+                format_value(row.get("preferred_mapping_codes")),
+                format_value(row.get("preferred_mapping_strings")),
+                format_value(mapping_quality_rating_value(row)),
+            ]
+        )
+        if evidence_column:
+            cells.append(format_value(row.get(evidence_column)))
+        return cells
     if source_key in {
         "umls_api_codes",
         "meddra_map_codes",
         "snomed_map_codes",
+        "medgen_codes",
         "snomed_broader_codes",
         "ohdsi_codes",
         "pubmedbert_codes",
@@ -2498,7 +2671,12 @@ def render_mdr_parent_examples_html(headers, grouped_rows):
     return "\n".join(sections)
 
 
-def render_mapping_source_summary_table(mapping_source_counts, total_concepts, mapping_source_unique_counts):
+def render_mapping_source_summary_table(
+    mapping_source_counts,
+    total_concepts,
+    mapping_source_unique_counts,
+    bridge_rows=None,
+):
     rows = [
         "<table>",
         (
@@ -2508,16 +2686,27 @@ def render_mapping_source_summary_table(mapping_source_counts, total_concepts, m
         "<tbody>",
     ]
     for source_key, label in SUMMARY_MAPPING_SOURCE_COLUMNS:
-        count = mapping_source_counts[source_key]
-        if count == 0:
+        count = mapping_source_counts.get(source_key, 0)
+        if count <= 0:
             continue
         share = f"{(count / total_concepts * 100):.1f}%" if total_concepts else "0.0%"
         if source_key == "mdr_parent_fallback":
             unique_html = "<em>n/a</em>"
         else:
-            unique_count = mapping_source_unique_counts[source_key]
+            unique_count = mapping_source_unique_counts.get(source_key, 0)
             unique_share = f"{(unique_count / total_concepts * 100):.1f}%" if total_concepts else "0.0%"
             unique_html = f"{unique_count} ({escape(unique_share)})"
+        rows.append(
+            "<tr>"
+            f"<td>{escape(label)}</td>"
+            f"<td>{count}</td>"
+            f"<td>{escape(share)}</td>"
+            f"<td>{unique_html}</td>"
+            "</tr>"
+        )
+    for label, count, share, unique_html in bridge_rows or []:
+        if not count:
+            continue
         rows.append(
             "<tr>"
             f"<td>{escape(label)}</td>"
@@ -2587,7 +2776,7 @@ def render_combined_mapping_examples_table(
 
     for source_key, _label in MAPPING_SOURCE_COLUMNS:
         sampled_rows = pick_rows(
-            mapping_source_candidates[source_key],
+            mapping_source_candidates.get(source_key, ()),
             example_count,
             source_key,
             ingredient_column,
@@ -2614,10 +2803,7 @@ def render_combined_mapping_examples_table(
 
 
 def meddra_concept_key(row):
-    return (
-        (row.get("effect_meddra_id") or "").strip(),
-        (row.get("effect_name") or "").strip(),
-    )
+    return (row.get("effect_meddra_id") or "").strip()
 
 
 def render_mdr_parent_fallback_examples_table(rows, example_count, ingredient_column, evidence_column):
@@ -2663,7 +2849,7 @@ def render_mdr_parent_fallback_examples_table(rows, example_count, ingredient_co
 
 
 def analyze_mdr_parent_thresholds(rows, args):
-    unmatched_rows = [row for row in rows if not has_value(row, "preferred_mapping_codes")]
+    unmatched_rows = [row for row in rows if row_is_unmatched(row)]
     analysis = {
         "available": False,
         "threshold": args.mdr_parent_min_score,
@@ -4023,13 +4209,27 @@ def unmatched_candidate_pubmedbert_enabled(args):
     python_path = getattr(args, "pubmedbert_python", "") or ""
     model_path = getattr(args, "pubmedbert_model", "") or ""
     available = pubmedbert_available(python_path, model_path)
-    if mode == "pubmedbert":
-        return available
-    return mode == "auto" and available
+    if not available:
+        raise RuntimeError(
+            "PubMedBERT is required for unmatched-candidate reranking but is not available. "
+            f"python={python_path!r}, model={model_path!r}"
+        )
+    return True
 
 
 def unmatched_candidate_description(args):
     reranker = unmatched_candidate_pubmedbert_mode(args)
+    if getattr(args, "disable_mdr_parent_fallback", False):
+        reranker_text = (
+            " Local lexical/UMLS candidates and any semantic reranking signals from "
+            "PubMedBERT/SapBERT-compatible checkpoints are merged into the same review queue."
+            if reranker != "off"
+            else " Local lexical/UMLS candidates are merged into the same review queue."
+        )
+        return (
+            f"<p><code>{escape(UNMATCHED_TOP_CANDIDATE_HEADER)}</code> lists the current shortlisted "
+            f"SNOMED candidates for each unmatched MedDRA concept.{reranker_text}</p>"
+        )
     parent_threshold = float(getattr(args, "unmatched_mdr_parent_min_score", UNMATCHED_MDR_PARENT_MIN_SCORE) or 0.0)
     reranker_text = (
         " Local lexical/UMLS candidates, lower-threshold MedDRA-parent candidates, and any semantic reranking "
@@ -4584,7 +4784,7 @@ def collect_unmatched_candidate_details(unmatched_rows, args, max_candidates=UNM
         or UNMATCHED_MDR_PARENT_MIN_SCORE
     )
     mdr_parent_index = {}
-    if concepts and args:
+    if concepts and args and not getattr(args, "disable_mdr_parent_fallback", False):
         mrconso = Path(getattr(args, "mrconso", "")).expanduser() if getattr(args, "mrconso", "") else None
         mrrel = Path(getattr(args, "mrrel", "")).expanduser() if getattr(args, "mrrel", "") else None
         target_codes = {
@@ -4627,6 +4827,11 @@ def collect_unmatched_candidate_details(unmatched_rows, args, max_candidates=UNM
     )
     progress_total = len(unmatched_items)
     progress_every = max(0, int(getattr(args, "progress_every", DEFAULT_PROGRESS_EVERY) or 0))
+    local_umls_search_url = getattr(args, "local_umls_search_url", DEFAULT_LOCAL_UMLS_SEARCH_URL)
+    local_umls_search_limit = int(
+        getattr(args, "local_umls_search_limit", DEFAULT_LOCAL_UMLS_REPORT_SEARCH_LIMIT) or 0
+    )
+    local_umls_search_enabled = bool(local_umls_search_url and local_umls_search_limit > 0)
     for index, (key, row) in enumerate(unmatched_items, start=1):
         effect_meddra_id, effect_name = key
         row_key = unmatched_choice_row_key(
@@ -4713,17 +4918,22 @@ def collect_unmatched_candidate_details(unmatched_rows, args, max_candidates=UNM
             source_kind = query_spec["source"]
             priority_bonus = query_spec["priority_bonus"]
             query_label = source_kind if source_kind == "effect_name" else f"query_{source_kind}"
-            try:
-                exact_local_candidates = local_umls_top_snomed_candidates(
-                    query_term,
-                    search_url=getattr(args, "local_umls_search_url", DEFAULT_LOCAL_UMLS_SEARCH_URL),
-                    limit=max(getattr(args, "local_umls_search_limit", DEFAULT_LOCAL_UMLS_REPORT_SEARCH_LIMIT), max_candidates * 3),
-                    timeout_seconds=getattr(args, "local_umls_search_timeout", DEFAULT_LOCAL_UMLS_REPORT_TIMEOUT),
-                    max_candidates=max_candidates,
-                    require_name_match=True,
-                )
-            except RuntimeError:
-                exact_local_candidates = []
+            exact_local_candidates = []
+            if local_umls_search_enabled:
+                try:
+                    exact_local_candidates = local_umls_top_snomed_candidates(
+                        query_term,
+                        search_url=local_umls_search_url,
+                        limit=max(local_umls_search_limit, max_candidates * 3),
+                        timeout_seconds=getattr(args, "local_umls_search_timeout", DEFAULT_LOCAL_UMLS_REPORT_TIMEOUT),
+                        max_candidates=max_candidates,
+                        require_name_match=True,
+                    )
+                except RuntimeError as exc:
+                    progress_log(
+                        f"Local UMLS search skipped for '{query_term}' because it is unavailable: {exc}"
+                    )
+                    exact_local_candidates = []
             for candidate in exact_local_candidates:
                 add_candidate(
                     candidate.get("code"),
@@ -4741,17 +4951,22 @@ def collect_unmatched_candidate_details(unmatched_rows, args, max_candidates=UNM
                         lexical_score=1.0,
                     )
 
-            try:
-                local_candidates = local_umls_top_snomed_candidates(
-                    query_term,
-                    search_url=getattr(args, "local_umls_search_url", DEFAULT_LOCAL_UMLS_SEARCH_URL),
-                    limit=max(getattr(args, "local_umls_search_limit", DEFAULT_LOCAL_UMLS_REPORT_SEARCH_LIMIT), max_candidates * 5),
-                    timeout_seconds=getattr(args, "local_umls_search_timeout", DEFAULT_LOCAL_UMLS_REPORT_TIMEOUT),
-                    max_candidates=max_candidates * 3,
-                    require_name_match=False,
-                )
-            except RuntimeError:
-                local_candidates = []
+            local_candidates = []
+            if local_umls_search_enabled:
+                try:
+                    local_candidates = local_umls_top_snomed_candidates(
+                        query_term,
+                        search_url=local_umls_search_url,
+                        limit=max(local_umls_search_limit, max_candidates * 5),
+                        timeout_seconds=getattr(args, "local_umls_search_timeout", DEFAULT_LOCAL_UMLS_REPORT_TIMEOUT),
+                        max_candidates=max_candidates * 3,
+                        require_name_match=False,
+                    )
+                except RuntimeError as exc:
+                    progress_log(
+                        f"Local UMLS search skipped for '{query_term}' because it is unavailable: {exc}"
+                    )
+                    local_candidates = []
             for candidate in local_candidates:
                 candidate_name = candidate.get("name") or ""
                 source = "local_umls_exact" if candidate_name_matches_term(query_term, candidate_name) else "local_umls"
@@ -5618,7 +5833,8 @@ def render_all_unmatched_pairs_section_html(
             f"<h2>All Unmatched MedDRA Codes ({len(table_rows)})</h2>",
             (
                 "<p>Deduplicated list of MedDRA concepts that still have no retained "
-                "<code>preferred_mapping_codes</code>. Each row represents one unmatched MedDRA code/name, with "
+                "<code>preferred_mapping_codes</code> and no recorded manual-review disposition. "
+                "Each row represents one unmatched MedDRA code/name, with "
                 "<code>Unmatched pairs</code> showing how many drug-effect pairs collapsed into that concept row.</p>"
             ),
             (
@@ -5635,6 +5851,7 @@ def render_summary_metrics_table(
     preferred_concepts,
     multiple_preferred_concepts,
     unmatched_concepts,
+    completed_manual_disposition_concepts=0,
 ):
     def pct(count):
         return f"{(count / total_concepts * 100):.1f}%" if total_concepts else "0.0%"
@@ -5643,8 +5860,8 @@ def render_summary_metrics_table(
         [
             "<table>",
             (
-                "<thead><tr><th>Summary metric</th><th>Unique MedDRA concepts</th>"
-                "<th>Share of total concepts</th></tr></thead>"
+                "<thead><tr><th>Summary metric</th><th>Unique MedDRA codes</th>"
+                "<th>Share of total codes</th></tr></thead>"
             ),
             "<tbody>",
             (
@@ -5652,14 +5869,354 @@ def render_summary_metrics_table(
                 f"<td>{pct(preferred_concepts)}</td></tr>"
             ),
             (
-                f"<tr><td>Concepts with multiple preferred mappings</td>"
+                f"<tr><td>Codes with multiple preferred mappings</td>"
                 f"<td>{multiple_preferred_concepts}</td><td>{pct(multiple_preferred_concepts)}</td></tr>"
             ),
             f"<tr><td>Unmatched</td><td>{unmatched_concepts}</td><td>{pct(unmatched_concepts)}</td></tr>",
+            (
+                f"<tr><td>Completed manual No Map dispositions</td>"
+                f"<td>{completed_manual_disposition_concepts}</td>"
+                f"<td>{pct(completed_manual_disposition_concepts)}</td></tr>"
+            ),
             "</tbody>",
             "</table>",
         ]
     )
+
+
+def bridge_source_label(prefix, source_sabs):
+    prefix = (prefix or "").strip()
+    source_sabs = (source_sabs or "").strip()
+    if prefix and source_sabs and source_sabs != prefix:
+        return f"{prefix}/{source_sabs}"
+    return prefix or source_sabs or "(blank)"
+
+
+def load_bridge_coverage_summary(path, code_column, selected_codes):
+    bridge_path = Path(path).expanduser()
+    if not bridge_path.exists():
+        raise FileNotFoundError(f"Missing bridge-path CSV: {bridge_path}")
+    summary = {
+        "path": str(bridge_path),
+        "selected_total": len(selected_codes),
+        "bridge_codes": set(),
+        "hpo_codes": set(),
+        "exact_bridge_codes": set(),
+        "exact_hpo_codes": set(),
+        "has_scope_metadata": False,
+        "source_prefix_codes": defaultdict(set),
+        "source_prefix_labels": {},
+    }
+    with open(bridge_path, "r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = reader.fieldnames or []
+        has_provenance_schema = {"source_vocab", "source_code", "maps_to_mondo", "maps_to_hpo"}.issubset(
+            fieldnames
+        )
+        if has_provenance_schema:
+            summary["has_scope_metadata"] = {
+                "maps_to_mondo_exact",
+                "maps_to_hpo_exact",
+            }.issubset(fieldnames)
+            expected_vocab = {
+                "meddra_code": "MedDRA",
+                "snomed_code": "SCTID",
+            }.get(code_column, "")
+            for row in reader:
+                if expected_vocab and (row.get("source_vocab") or "").strip() != expected_vocab:
+                    continue
+                code = (row.get("source_code") or "").strip()
+                if not code or code not in selected_codes:
+                    continue
+                if (row.get("maps_to_mondo") or "").strip().lower() == "yes":
+                    summary["bridge_codes"].add(code)
+                    summary["source_prefix_codes"]["MONDO"].add(code)
+                    summary["source_prefix_labels"].setdefault("MONDO", "MONDO")
+                if (row.get("maps_to_hpo") or "").strip().lower() == "yes":
+                    summary["hpo_codes"].add(code)
+                    summary["source_prefix_codes"]["HP"].add(code)
+                    summary["source_prefix_labels"].setdefault("HP", "HPO")
+                if (row.get("maps_to_mondo_exact") or "").strip().lower() == "yes":
+                    summary["exact_bridge_codes"].add(code)
+                if (row.get("maps_to_hpo_exact") or "").strip().lower() == "yes":
+                    summary["exact_hpo_codes"].add(code)
+            return summary
+
+        if code_column not in fieldnames:
+            raise ValueError(f"{bridge_path} is missing required column {code_column!r}")
+        if "source_prefix" not in fieldnames and "source_prefixes" not in fieldnames:
+            raise ValueError(
+                f"{bridge_path} is missing required column 'source_prefix' or 'source_prefixes'"
+            )
+        for row in reader:
+            code = (row.get(code_column) or "").strip()
+            if not code or code not in selected_codes:
+                continue
+            summary["bridge_codes"].add(code)
+            prefixes = split_pipe_values(row.get("source_prefixes"))
+            if not prefixes:
+                prefix = (row.get("source_prefix") or "").strip()
+                prefixes = [prefix] if prefix else []
+            for prefix in prefixes:
+                summary["source_prefix_codes"][prefix].add(code)
+                summary["source_prefix_labels"].setdefault(
+                    prefix,
+                    bridge_source_label(prefix, row.get("source_sabs")),
+                )
+            if "HP" in prefixes:
+                summary["hpo_codes"].add(code)
+    return summary
+
+
+def load_bridge_coverage_summary_from_rows(rows, code_column, selected_codes):
+    summary = {
+        "path": "",
+        "selected_total": len(selected_codes),
+        "bridge_codes": set(),
+        "hpo_codes": set(),
+        "exact_bridge_codes": set(),
+        "exact_hpo_codes": set(),
+        "has_scope_metadata": False,
+        "source_prefix_codes": defaultdict(set),
+        "source_prefix_labels": {},
+    }
+    if not rows or not selected_codes:
+        return summary
+
+    for row in rows:
+        if code_column == "preferred_mapping_codes":
+            row_codes = parse_code_list(row.get(code_column))
+        else:
+            code = (row.get(code_column) or "").strip()
+            row_codes = [code] if code else []
+        if not row_codes:
+            continue
+
+        sources = set(split_pipe_values(row.get("mondo_mapping_sources")))
+        has_hpo = "hpo_xref_from_meddra" in sources
+        has_mondo = any(
+            source in sources
+            for source in ("direct_meddra", "umls_from_meddra", "umls_xref_from_meddra")
+        ) or bool((row.get("mondo_codes") or "").strip()) or bool((row.get("mondo_ids") or "").strip())
+        if not has_hpo and not has_mondo:
+            continue
+
+        for code in row_codes:
+            if code not in selected_codes:
+                continue
+            if has_mondo:
+                summary["bridge_codes"].add(code)
+                summary["source_prefix_codes"]["UMLS"].add(code)
+                summary["source_prefix_labels"].setdefault("UMLS", "UMLS")
+            if has_hpo:
+                summary["hpo_codes"].add(code)
+                summary["source_prefix_codes"]["HP"].add(code)
+                summary["source_prefix_labels"].setdefault("HP", "HPO")
+    return summary
+
+
+def render_bridge_overview_table(
+    label,
+    total_codes,
+    bridge_codes,
+    hpo_codes,
+    exact_bridge_codes=None,
+    exact_hpo_codes=None,
+):
+    bridge_count = len(bridge_codes)
+    hpo_count = len(hpo_codes)
+    both_count = len(bridge_codes & hpo_codes)
+    mondo_only_count = bridge_count - both_count
+    hpo_only_count = hpo_count - both_count
+    neither_count = total_codes - len(bridge_codes | hpo_codes)
+
+    def share(value):
+        return format_percentage(value / total_codes if total_codes else None) or "0%"
+
+    rows = [
+        ("Total unique codes", total_codes, "100%" if total_codes else "0%"),
+        ("Maps to MONDO", bridge_count, share(bridge_count)),
+        ("Maps to HPO", hpo_count, share(hpo_count)),
+        ("Maps to both MONDO and HPO", both_count, share(both_count)),
+        ("MONDO only", mondo_only_count, share(mondo_only_count)),
+        ("HPO only", hpo_only_count, share(hpo_only_count)),
+        ("Maps to neither MONDO nor HPO", neither_count, share(neither_count)),
+    ]
+    if exact_bridge_codes is not None and exact_hpo_codes is not None:
+        exact_bridge_count = len(exact_bridge_codes)
+        exact_hpo_count = len(exact_hpo_codes)
+        rows[2:2] = [
+            ("Maps to MONDO by an exact-only route", exact_bridge_count, share(exact_bridge_count)),
+            (
+                "Maps to MONDO only through broader/related mappings",
+                bridge_count - exact_bridge_count,
+                share(bridge_count - exact_bridge_count),
+            ),
+        ]
+        hpo_row_index = next(index for index, row in enumerate(rows) if row[0] == "Maps to HPO") + 1
+        rows[hpo_row_index:hpo_row_index] = [
+            ("Maps to HPO by an exact-only route", exact_hpo_count, share(exact_hpo_count)),
+            (
+                "Maps to HPO only through broader/related mappings",
+                hpo_count - exact_hpo_count,
+                share(hpo_count - exact_hpo_count),
+            ),
+        ]
+    table = [
+        "<table>",
+        f"<thead><tr><th>{escape(label)} summary</th><th>Codes</th><th>Share of total</th></tr></thead>",
+        "<tbody>",
+    ]
+    for metric, count, pct in rows:
+        table.append(
+            "<tr>"
+            f"<td>{escape(metric)}</td>"
+            f"<td>{count}</td>"
+            f"<td>{escape(pct)}</td>"
+            "</tr>"
+        )
+    table.extend(["</tbody>", "</table>"])
+    return "\n".join(table)
+
+
+def render_bridge_status_table(code_status, bridge_codes, hpo_codes):
+    status_rows = [
+        ("Single preferred mapping", {code for code, status in code_status.items() if status["preferred"] and not status["multiple"]}),
+        ("Multiple preferred mappings", {code for code, status in code_status.items() if status["multiple"]}),
+        ("Unmatched", {code for code, status in code_status.items() if status["unmatched"]}),
+    ]
+    table = [
+        "<table>",
+        "<thead><tr><th>MedDRA code status</th><th>Codes</th><th>Share of MedDRA total</th>"
+        "<th>Maps to MONDO</th><th>Maps to HPO</th><th>Maps to both</th>"
+        "<th>Maps to neither MONDO nor HPO</th></tr></thead>",
+        "<tbody>",
+    ]
+    total_codes = len(code_status)
+    for label, codes in status_rows:
+        mondo_codes = codes & bridge_codes
+        hpo_codes_in_status = codes & hpo_codes
+        both_codes = mondo_codes & hpo_codes_in_status
+        neither_codes = codes - bridge_codes - hpo_codes
+        share = format_percentage(len(codes) / total_codes if total_codes else None) or "0%"
+        table.append(
+            "<tr>"
+            f"<td>{escape(label)}</td>"
+            f"<td>{len(codes)}</td>"
+            f"<td>{escape(share)}</td>"
+            f"<td>{len(mondo_codes)}</td>"
+            f"<td>{len(hpo_codes_in_status)}</td>"
+            f"<td>{len(both_codes)}</td>"
+            f"<td>{len(neither_codes)}</td>"
+            "</tr>"
+        )
+    table.extend(["</tbody>", "</table>"])
+    return "\n".join(table)
+
+
+def render_bridge_prefix_breakdown_table(label, summary, total_codes):
+    prefix_to_codes = summary["source_prefix_codes"]
+    prefix_to_label = summary["source_prefix_labels"]
+    if not prefix_to_codes:
+        return ""
+    sorted_prefixes = sorted(
+        prefix_to_codes,
+        key=lambda prefix: (
+            -(len(prefix_to_codes[prefix])),
+            prefix_to_label.get(prefix, prefix),
+        ),
+    )
+    table = [
+        "<table>",
+        (
+                "<thead><tr><th>Source prefix</th><th>Unique codes</th>"
+                f"<th>Share of {escape(label)} total</th></tr></thead>"
+        ),
+        "<tbody>",
+    ]
+    for prefix in sorted_prefixes:
+        count = len(prefix_to_codes[prefix])
+        pct = format_percentage(count / total_codes if total_codes else None) or "0%"
+        table.append(
+                "<tr>"
+                f"<td>{escape(prefix_to_label.get(prefix, prefix))}</td>"
+                f"<td>{count}</td>"
+                f"<td>{escape(pct)}</td>"
+                "</tr>"
+            )
+    table.extend(["</tbody>", "</table>"])
+    return "\n".join(table)
+
+
+def render_bridge_coverage_section_html(meddra_summary, snomed_summary, meddra_code_status):
+    sections = [
+        "<section id=\"mondo-hpo-bridge-coverage\">",
+        "<h2>MONDO and HPO Bridge Coverage</h2>",
+        (
+            "<p>This section is code-level: the denominator is the unique MedDRA codes and unique preferred "
+            "SNOMED codes present in the min-5 mapped report. The core summary above remains concept-row based "
+            "for the direct mapping sources. Here, <code>MONDO</code> means any code with at least one path to a "
+            "MONDO target in the provenance summary, and <code>HPO</code> means any code with at least one path "
+            "to an HPO target in the provenance summary. Expanded coverage retains broader/related MONDO "
+            "predicates; exact-only and broader/related-only counts are labeled separately for every source.</p>"
+        ),
+    ]
+    if meddra_summary is not None:
+        total_codes = meddra_summary["selected_total"]
+        bridge_codes = meddra_summary["bridge_codes"]
+        hpo_codes = meddra_summary["hpo_codes"]
+        both_codes = bridge_codes & hpo_codes
+        sections.extend(
+            [
+                "<h3>MedDRA codes</h3>",
+                render_bridge_overview_table(
+                    "MedDRA",
+                    total_codes,
+                    bridge_codes,
+                    hpo_codes,
+                    meddra_summary["exact_bridge_codes"] if meddra_summary.get("has_scope_metadata") else None,
+                    meddra_summary["exact_hpo_codes"] if meddra_summary.get("has_scope_metadata") else None,
+                ),
+                (
+                    "<p><strong>Overlap:</strong> "
+                    f"{len(both_codes)} MedDRA codes are in both MONDO and HPO; that is "
+                    f"{escape(format_percentage(len(both_codes) / len(bridge_codes)) or '0%')} of MONDO-linked "
+                    f"MedDRA codes and {escape(format_percentage(len(both_codes) / len(hpo_codes)) or '0%')} of "
+                    "HPO-linked MedDRA codes.</p>"
+                    if bridge_codes and hpo_codes
+                    else ""
+                ),
+            ]
+        )
+    if snomed_summary is not None:
+        total_codes = snomed_summary["selected_total"]
+        bridge_codes = snomed_summary["bridge_codes"]
+        hpo_codes = snomed_summary["hpo_codes"]
+        both_codes = bridge_codes & hpo_codes
+        sections.extend(
+            [
+                "<h3>SNOMED codes</h3>",
+                render_bridge_overview_table(
+                    "SNOMED",
+                    total_codes,
+                    bridge_codes,
+                    hpo_codes,
+                    snomed_summary["exact_bridge_codes"] if snomed_summary.get("has_scope_metadata") else None,
+                    snomed_summary["exact_hpo_codes"] if snomed_summary.get("has_scope_metadata") else None,
+                ),
+                (
+                    "<p><strong>Overlap:</strong> "
+                    f"{len(both_codes)} SNOMED codes are in both MONDO and HPO; that is "
+                    f"{escape(format_percentage(len(both_codes) / len(bridge_codes)) or '0%')} of MONDO-linked "
+                    f"SNOMED codes and {escape(format_percentage(len(both_codes) / len(hpo_codes)) or '0%')} of "
+                    "HPO-linked SNOMED codes.</p>"
+                    if bridge_codes and hpo_codes
+                    else ""
+                ),
+            ]
+        )
+    sections.append("</section>")
+    return "\n".join([section for section in sections if section])
 
 
 def main():
@@ -5735,6 +6292,15 @@ def main():
             "unmatched": False,
         }
     )
+    meddra_code_status = defaultdict(
+        lambda: {
+            "preferred": False,
+            "multiple": False,
+            "unmatched": True,
+        }
+    )
+    selected_meddra_codes = set()
+    selected_snomed_codes = set()
     mapping_source_candidates = {
         source_key: empty_example_collector(args.examples)
         for source_key, _label in REPORT_SECTION_COLUMNS
@@ -5850,7 +6416,7 @@ def main():
                     section_summary["full_support_reaction_count"] += 1
                 elif label_support_ratio not in (None, 0.0):
                     section_summary["partial_support_reaction_count"] += 1
-        if not has_value(row, "preferred_mapping_codes"):
+        if row_is_unmatched(row):
             total_unmatched_rows += 1
             unmatched_all_rows.append(row)
             unmatched_key = (
@@ -5861,6 +6427,19 @@ def main():
             current_unmatched = unmatched_best_rows.get(unmatched_key)
             if current_unmatched is None or unmatched_rank_key < current_unmatched[0]:
                 unmatched_best_rows[unmatched_key] = (unmatched_rank_key, row)
+        meddra_code = (row.get("effect_meddra_id") or "").strip()
+        if meddra_code:
+            selected_meddra_codes.add(meddra_code)
+            code_status = meddra_code_status[meddra_code]
+            if has_value(row, "preferred_mapping_codes"):
+                code_status["preferred"] = True
+                code_status["unmatched"] = False
+                if preferred_mapping_count(row) > 1:
+                    code_status["multiple"] = True
+            elif row_is_unmatched(row) and not code_status["preferred"]:
+                code_status["unmatched"] = True
+        for code in parse_code_list(row.get("preferred_mapping_codes")):
+            selected_snomed_codes.add(code)
         direct_keys = direct_mapping_source_keys(row)
         concept_key = meddra_concept_key(row)
         if concept_key != ("", ""):
@@ -5869,7 +6448,7 @@ def main():
                 concept_status["preferred_mapping_present"] = True
             if preferred_mapping_count(row) > 1:
                 concept_status["multiple_preferred_mappings"] = True
-            if not has_value(row, "preferred_mapping_codes"):
+            if row_is_unmatched(row):
                 concept_status["unmatched"] = True
         if len(direct_keys) == 1:
             concept_direct_sources[concept_key].add(direct_keys[0])
@@ -5917,6 +6496,14 @@ def main():
         1 for concept_status in concept_mapping_status.values() if concept_status["multiple_preferred_mappings"]
     )
     unmatched_concepts = sum(1 for concept_status in concept_mapping_status.values() if concept_status["unmatched"])
+    completed_manual_disposition_concepts = len(
+        {
+            meddra_concept_key(row)
+            for row in rows
+            if (row.get("mapping_decision") or "").strip().startswith("manual_review_")
+            and meddra_concept_key(row)
+        }
+    )
     for concept_key, matched_sources in concept_source_matches.items():
         for source_key in matched_sources:
             mapping_source_counts[source_key] += 1
@@ -5935,7 +6522,40 @@ def main():
             dailymed_indications=dailymed_indications,
             dailymed_adverse_reactions=dailymed_adverse_reactions,
             dailymed_available_set_ids=dailymed_available_set_ids,
-        )
+            )
+
+    bridge_overview_mode = args.report_mode == "bridge-overview"
+    bridge_meddra_summary = None
+    bridge_snomed_summary = None
+    if bridge_overview_mode:
+        if args.bridge_meddra_paths or args.bridge_snomed_paths:
+            progress_log("Report build: loading MONDO/HPO bridge coverage files")
+            if args.bridge_meddra_paths:
+                bridge_meddra_summary = load_bridge_coverage_summary(
+                    args.bridge_meddra_paths,
+                    "meddra_code",
+                    selected_meddra_codes,
+                )
+            if args.bridge_snomed_paths:
+                bridge_snomed_summary = load_bridge_coverage_summary(
+                    args.bridge_snomed_paths,
+                    "snomed_code",
+                    selected_snomed_codes,
+                )
+            progress_log("Report build: MONDO/HPO bridge coverage files loaded")
+        else:
+            progress_log("Report build: summarizing MONDO/HPO bridge evidence from mapped rows")
+            bridge_meddra_summary = load_bridge_coverage_summary_from_rows(
+                rows,
+                "effect_meddra_id",
+                selected_meddra_codes,
+            )
+            bridge_snomed_summary = load_bridge_coverage_summary_from_rows(
+                rows,
+                "preferred_mapping_codes",
+                selected_snomed_codes,
+            )
+            progress_log("Report build: MONDO/HPO bridge evidence summarized")
 
     mapping_source_examples = {}
     sampled_mapping_source_rows = {}
@@ -5981,6 +6601,81 @@ def main():
             ]
         mapping_source_examples[source_key] = (headers, rows_for_render)
 
+    if bridge_overview_mode:
+        out_path = Path(args.out_path).expanduser()
+        html_output = html_document_prefix(args.title)
+        generated_at = datetime.now(timezone.utc).isoformat()
+        git_revision = current_git_revision()
+        main_provenance_metadata = {
+            "generated_at": generated_at,
+            "git_revision": git_revision,
+            "input_path": str(in_path),
+            "output_path": str(out_path),
+            "title": args.title,
+            "total_rows": total_rows,
+            "total_meddra_concepts": total_meddra_concepts,
+            "preferred_concepts": preferred_concepts,
+            "multiple_preferred_concepts": multiple_preferred_concepts,
+            "unmatched_concepts": unmatched_concepts,
+            "local_umls_only_min_confidence_score": float(
+                getattr(args, "local_umls_only_min_confidence_score", 0.0) or 0.0
+            ),
+            "local_umls_demoted_rows": local_umls_floor_row_count,
+            "local_umls_demoted_concepts": local_umls_floor_concept_count,
+        }
+        if bridge_meddra_summary is not None:
+            main_provenance_metadata["bridge_meddra_paths"] = str(
+                Path(args.bridge_meddra_paths).expanduser()
+            )
+            main_provenance_metadata["bridge_meddra_codes"] = len(bridge_meddra_summary["bridge_codes"])
+            main_provenance_metadata["bridge_meddra_hpo_codes"] = len(bridge_meddra_summary["hpo_codes"])
+        if bridge_snomed_summary is not None:
+            main_provenance_metadata["bridge_snomed_paths"] = str(
+                Path(args.bridge_snomed_paths).expanduser()
+            )
+            main_provenance_metadata["bridge_snomed_codes"] = len(bridge_snomed_summary["bridge_codes"])
+            main_provenance_metadata["bridge_snomed_hpo_codes"] = len(bridge_snomed_summary["hpo_codes"])
+        html_output.append(render_html_provenance_comment(main_provenance_metadata))
+
+        bridge_coverage_section_html = ""
+        if bridge_meddra_summary is not None or bridge_snomed_summary is not None:
+            bridge_coverage_section_html = render_bridge_coverage_section_html(
+                bridge_meddra_summary,
+                bridge_snomed_summary,
+                meddra_code_status,
+            )
+
+        bridge_overview_sections = [
+        "<h2>Mapping Source Coverage for MedDRA-to-SNOMED Mapping</h2>",
+        (
+            "<p>This section summarizes source coverage for resolving MedDRA terms to SNOMED concepts. "
+            "<strong>Only-source contribution</strong> counts unique MedDRA codes where that source was the "
+            "only direct MedDRA-to-SNOMED mapping source present among Manual review, UMLS/String text match, "
+            "Local UMLS search, MedDRA-&gt;SNOMED, SNOMED-&gt;MedDRA, and PubMedBERT semantic similarity. "
+            "The MONDO/HPO bridge coverage is reported in the section below.</p>"
+        ),
+            render_mapping_source_summary_table(
+                mapping_source_counts,
+                total_meddra_concepts,
+                mapping_source_unique_counts,
+            ),
+            render_summary_metrics_table(
+                total_meddra_concepts,
+                preferred_concepts,
+                multiple_preferred_concepts,
+                unmatched_concepts,
+                completed_manual_disposition_concepts,
+            ),
+        ]
+        if bridge_coverage_section_html:
+            bridge_overview_sections.append(bridge_coverage_section_html)
+        html_output.extend(bridge_overview_sections)
+        html_output.extend(["</body>", "</html>"])
+        progress_log(f"Report build: writing main HTML report to {out_path}")
+        with open(out_path, "w", encoding="utf-8", newline="") as f:
+            f.write("\n".join(html_output))
+        print(f"Wrote {out_path}.")
+        return
     deduped_unmatched_rows = [
         row
         for _rank_key, row in sorted(unmatched_best_rows.values(), key=lambda item: item[0])
@@ -6036,8 +6731,11 @@ def main():
     unmatched_candidate_details.update(
         collect_unmatched_candidate_details(delta_unmatched_rows, args)
     )
-    progress_log("Report build: analyzing MedDRA parent fallback thresholds")
-    mdr_parent_threshold_analysis = analyze_mdr_parent_thresholds(rows, args)
+    if getattr(args, "disable_mdr_parent_fallback", False):
+        mdr_parent_threshold_analysis = {"available": False}
+    else:
+        progress_log("Report build: analyzing MedDRA parent fallback thresholds")
+        mdr_parent_threshold_analysis = analyze_mdr_parent_thresholds(rows, args)
     progress_log(f"Report build: writing unmatched choice TSV to {unmatched_choice_path}")
     write_unmatched_choice_file(
         unmatched_choice_path,
@@ -6076,16 +6774,31 @@ def main():
         "local_umls_demoted_rows": local_umls_floor_row_count,
         "local_umls_demoted_concepts": local_umls_floor_concept_count,
     }
+    if bridge_meddra_summary is not None:
+        main_provenance_metadata["bridge_meddra_paths"] = str(Path(args.bridge_meddra_paths).expanduser())
+        main_provenance_metadata["bridge_meddra_codes"] = len(bridge_meddra_summary["bridge_codes"])
+        main_provenance_metadata["bridge_meddra_hpo_codes"] = len(bridge_meddra_summary["hpo_codes"])
+    if bridge_snomed_summary is not None:
+        main_provenance_metadata["bridge_snomed_paths"] = str(Path(args.bridge_snomed_paths).expanduser())
+        main_provenance_metadata["bridge_snomed_codes"] = len(bridge_snomed_summary["bridge_codes"])
+        main_provenance_metadata["bridge_snomed_hpo_codes"] = len(bridge_snomed_summary["hpo_codes"])
     html_output.append(render_html_provenance_comment(main_provenance_metadata))
 
-    mapping_body_sections = [
-        render_top_faers_reactions_table(rows, ingredient_column),
+    bridge_coverage_section_html = ""
+    if bridge_meddra_summary is not None or bridge_snomed_summary is not None:
+        bridge_coverage_section_html = render_bridge_coverage_section_html(
+            bridge_meddra_summary,
+            bridge_snomed_summary,
+            meddra_code_status,
+        )
+
+    bridge_overview_sections = [
         "<h2>Mapping Source Coverage for MedDRA-to-SNOMED Mapping</h2>",
         (
             "<p>This section summarizes source coverage for resolving MedDRA terms to SNOMED concepts. "
-            "<strong>Only-source contribution</strong> counts unique MedDRA concepts where that source was the "
-            "only direct MedDRA-to-SNOMED mapping source present among UMLS/String text match, MedDRA-&gt;SNOMED, "
-            "SNOMED-&gt;MedDRA, OHDSI, and PubMedBERT semantic similarity.</p>"
+            "<strong>Only-source contribution</strong> counts unique MedDRA codes where that source was the "
+            "only direct MedDRA-to-SNOMED mapping source present among Manual review, UMLS/String text match, "
+            "MedDRA-&gt;SNOMED, SNOMED-&gt;MedDRA, and PubMedBERT semantic similarity.</p>"
         ),
         render_mapping_source_summary_table(
             mapping_source_counts,
@@ -6097,44 +6810,69 @@ def main():
             preferred_concepts,
             multiple_preferred_concepts,
             unmatched_concepts,
-        ),
-        "<h2>Representative Mapping Examples</h2>",
-        (
-            "<p>Representative mapped drug-effect pairs across the direct mapping sources, including pairs supported "
-            "by multiple sources.</p>"
-        ),
-        (
-            "<p><em>Report-stage Local UMLS confidence floor applied:</em> retained mappings supported only by "
-            f"Local UMLS search and scoring below <code>{float(getattr(args, 'local_umls_only_min_confidence_score', 0.0) or 0.0):.2f}</code> "
-            "were treated as unmatched before candidate generation.</p>"
-            if float(getattr(args, "local_umls_only_min_confidence_score", 0.0) or 0.0) > 0.0
-            else ""
-        ),
-        render_combined_mapping_examples_table(
-            sampled_mapping_source_rows,
-            rows,
-            args.examples,
-            ingredient_column,
-            display_evidence_column,
-        ),
-        unmatched_section_html,
-        (
-            "<p>Broader MedDRA-parent suggestions are folded into the unmatched candidate shortlist rather than "
-            "counted as Mapping Source Coverage. The retained parent-fallback artifact, when present in the mapped "
-            f"CSV, remains available separately: <a href=\"{escape(parent_report_path.name)}\">"
-            "MedDRA parent mapping report</a>.</p>"
-        ),
-        render_all_unmatched_pairs_section_html(
-            unmatched_concept_rows,
-            ingredient_column,
-            display_evidence_column,
-            args,
-            unmatched_candidate_details,
-            unmatched_choice_path.name,
+            completed_manual_disposition_concepts,
         ),
     ]
 
-    if args.drug_summary_mode == "reactions":
+    if bridge_coverage_section_html:
+        bridge_overview_sections.append(bridge_coverage_section_html)
+
+    if bridge_overview_mode:
+        html_output.extend(bridge_overview_sections)
+        html_output.extend(["</body>", "</html>"])
+        progress_log(f"Report build: writing main HTML report to {out_path}")
+        with open(out_path, "w", encoding="utf-8", newline="") as f:
+            f.write("\n".join(html_output))
+        print(f"Wrote {out_path}.")
+        return
+
+    if bridge_overview_mode:
+        mapping_body_sections = bridge_overview_sections
+    elif args.drug_summary_mode == "reactions":
+        mapping_body_sections = [
+            render_top_faers_reactions_table(rows, ingredient_column),
+            *bridge_overview_sections,
+            "<h2>Representative Mapping Examples</h2>",
+            (
+                "<p>Representative mapped drug-effect pairs across the direct mapping sources, including pairs supported "
+                "by multiple sources.</p>"
+            ),
+            (
+                "<p><em>Report-stage Local UMLS confidence floor applied:</em> retained mappings supported only by "
+                f"Local UMLS search and scoring below <code>{float(getattr(args, 'local_umls_only_min_confidence_score', 0.0) or 0.0):.2f}</code> "
+                "were treated as unmatched before candidate generation.</p>"
+                if float(getattr(args, "local_umls_only_min_confidence_score", 0.0) or 0.0) > 0.0
+                else ""
+            ),
+            render_combined_mapping_examples_table(
+                sampled_mapping_source_rows,
+                rows,
+                args.examples,
+                ingredient_column,
+                display_evidence_column,
+            ),
+            unmatched_section_html,
+            *(
+                []
+                if getattr(args, "disable_mdr_parent_fallback", False)
+                else [
+                    (
+                        "<p>Broader MedDRA-parent suggestions are folded into the unmatched candidate shortlist rather than "
+                        "counted as Mapping Source Coverage. The retained parent-fallback artifact, when present in the mapped "
+                        f"CSV, remains available separately: <a href=\"{escape(parent_report_path.name)}\">"
+                        "MedDRA parent mapping report</a>.</p>"
+                    )
+                ]
+            ),
+            render_all_unmatched_pairs_section_html(
+                unmatched_concept_rows,
+                ingredient_column,
+                display_evidence_column,
+                args,
+                unmatched_candidate_details,
+                unmatched_choice_path.name,
+            ),
+        ]
         html_output.extend(
             [
                 (
@@ -6147,6 +6885,50 @@ def main():
             ]
         )
     else:
+        mapping_body_sections = [
+            render_top_faers_reactions_table(rows, ingredient_column),
+            *bridge_overview_sections,
+            "<h2>Representative Mapping Examples</h2>",
+            (
+                "<p>Representative mapped drug-effect pairs across the direct mapping sources, including pairs supported "
+                "by multiple sources.</p>"
+            ),
+            (
+                "<p><em>Report-stage Local UMLS confidence floor applied:</em> retained mappings supported only by "
+                f"Local UMLS search and scoring below <code>{float(getattr(args, 'local_umls_only_min_confidence_score', 0.0) or 0.0):.2f}</code> "
+                "were treated as unmatched before candidate generation.</p>"
+                if float(getattr(args, "local_umls_only_min_confidence_score", 0.0) or 0.0) > 0.0
+                else ""
+            ),
+            render_combined_mapping_examples_table(
+                sampled_mapping_source_rows,
+                rows,
+                args.examples,
+                ingredient_column,
+                display_evidence_column,
+            ),
+            unmatched_section_html,
+            *(
+                []
+                if getattr(args, "disable_mdr_parent_fallback", False)
+                else [
+                    (
+                        "<p>Broader MedDRA-parent suggestions are folded into the unmatched candidate shortlist rather than "
+                        "counted as Mapping Source Coverage. The retained parent-fallback artifact, when present in the mapped "
+                        f"CSV, remains available separately: <a href=\"{escape(parent_report_path.name)}\">"
+                        "MedDRA parent mapping report</a>.</p>"
+                    )
+                ]
+            ),
+            render_all_unmatched_pairs_section_html(
+                unmatched_concept_rows,
+                ingredient_column,
+                display_evidence_column,
+                args,
+                unmatched_candidate_details,
+                unmatched_choice_path.name,
+            ),
+        ]
         html_output.extend(
             [
                 *matched_report_intro_html(args),
@@ -6161,33 +6943,35 @@ def main():
     with open(out_path, "w", encoding="utf-8", newline="") as f:
         f.write("\n".join(html_output))
 
-    parent_report_title = f"{args.title} - MedDRA Parent Mapping"
-    parent_body = [
-        f"<p><a href=\"{escape(out_path.name)}\">Back to main report</a></p>",
-        render_mdr_parent_report_section(
-            rows,
-            total_rows,
-            total_unmatched_rows,
-            args.examples,
-            ingredient_column,
-            display_evidence_column,
-            mdr_parent_threshold_analysis,
-        ),
-    ]
-    write_html_document(
-        parent_report_path,
-        parent_report_title,
-        parent_body,
-        provenance_metadata={
-            **main_provenance_metadata,
-            "output_path": str(parent_report_path),
-            "title": parent_report_title,
-            "report_kind": "mdr_parent",
-        },
-    )
-    progress_log(f"Report build: writing MedDRA parent HTML report to {parent_report_path}")
+    if not bridge_overview_mode and not getattr(args, "disable_mdr_parent_fallback", False):
+        parent_report_title = f"{args.title} - MedDRA Parent Mapping"
+        parent_body = [
+            f"<p><a href=\"{escape(out_path.name)}\">Back to main report</a></p>",
+            render_mdr_parent_report_section(
+                rows,
+                total_rows,
+                total_unmatched_rows,
+                args.examples,
+                ingredient_column,
+                display_evidence_column,
+                mdr_parent_threshold_analysis,
+            ),
+        ]
+        write_html_document(
+            parent_report_path,
+            parent_report_title,
+            parent_body,
+            provenance_metadata={
+                **main_provenance_metadata,
+                "output_path": str(parent_report_path),
+                "title": parent_report_title,
+                "report_kind": "mdr_parent",
+            },
+        )
+        progress_log(f"Report build: writing MedDRA parent HTML report to {parent_report_path}")
     print(f"Wrote {out_path}.")
-    print(f"Wrote {parent_report_path}.")
+    if not bridge_overview_mode and not getattr(args, "disable_mdr_parent_fallback", False):
+        print(f"Wrote {parent_report_path}.")
 
 
 if __name__ == "__main__":

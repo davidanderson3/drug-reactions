@@ -68,6 +68,8 @@ def resolve_semantic_model_paths(primary_model_path=""):
         ]
     )
     for candidate in candidates:
+        if str(candidate).strip() in {"", "."}:
+            continue
         if not candidate.exists():
             continue
         normalized = str(candidate.resolve())
@@ -79,8 +81,14 @@ def resolve_semantic_model_paths(primary_model_path=""):
 
 
 def pubmedbert_available(python_path, model_path):
-    python_path = Path(python_path) if python_path else Path("")
-    return python_path.exists() and bool(resolve_semantic_model_paths(model_path))
+    if not str(python_path or "").strip():
+        return False
+    resolved_python_path = Path(python_path)
+    return (
+        resolved_python_path.exists()
+        and not resolved_python_path.is_dir()
+        and bool(resolve_semantic_model_paths(model_path))
+    )
 
 
 def _run_semantic_worker(specs, python_path, model_path, batch_size, top_k):

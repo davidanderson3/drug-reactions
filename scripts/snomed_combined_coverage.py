@@ -1078,6 +1078,45 @@ def collapse_semantic_family_preferred_codes(preferred_codes, lexical_forms_by_c
     return collapsed
 
 
+def preferred_label_forms(code, lexical_forms_by_code, concept_metadata_by_code=None):
+    forms = []
+    concept_name = ""
+    if concept_metadata_by_code:
+        concept_name = (concept_metadata_by_code.get(code, {}).get("concept_name") or "").strip()
+    if concept_name:
+        forms.append(concept_name)
+    for form_entry in lexical_forms_by_code.get(code, ()):
+        if isinstance(form_entry, tuple):
+            form, form_kind = form_entry
+            if form_kind != LEXICAL_FORM_PREFERRED:
+                continue
+        else:
+            form = form_entry
+        if form and form not in forms:
+            forms.append(form)
+    return tuple(forms)
+
+
+def exact_preferred_label_codes(term, codes, lexical_forms_by_code, concept_metadata_by_code=None):
+    if not codes:
+        return set()
+
+    term_norm = normalize_lexical_text(term)
+    term_tokens = set(lexical_tokens(term))
+    exact_codes = set()
+    for code in codes:
+        for form in preferred_label_forms(code, lexical_forms_by_code, concept_metadata_by_code):
+            form_norm = normalize_lexical_text(form)
+            form_tokens = set(lexical_tokens(form))
+            if form_norm and form_norm == term_norm:
+                exact_codes.add(code)
+                break
+            if term_tokens and form_tokens == term_tokens:
+                exact_codes.add(code)
+                break
+    return exact_codes
+
+
 def wrapper_specificity_rank(term, code, lexical_forms_by_code, concept_metadata_by_code):
     concept_name = ""
     if concept_metadata_by_code:
@@ -1272,6 +1311,21 @@ def concept_type_tie_break_preferred_codes(preferred_codes, concept_metadata_by_
     return best_codes
 
 
+def deterministic_single_preferred_code(preferred_codes, concept_metadata_by_code):
+    if len(preferred_codes) <= 1:
+        return preferred_codes
+
+    return {
+        min(
+            preferred_codes,
+            key=lambda code: (
+                code_type_preference_rank((concept_metadata_by_code or {}).get(code)),
+                code,
+            ),
+        )
+    }
+
+
 def active_standard_preferred_codes(preferred_codes, concept_metadata_by_code):
     if len(preferred_codes) <= 1 or not concept_metadata_by_code:
         return preferred_codes
@@ -1287,27 +1341,90 @@ def active_standard_preferred_codes(preferred_codes, concept_metadata_by_code):
     return active_standard_codes or preferred_codes
 
 
+def finalize_preferred_codes(term, preferred_codes, lexical_forms_by_code, concept_metadata_by_code=None):
+    preferred = active_standard_preferred_codes(preferred_codes, concept_metadata_by_code)
+    preferred = collapse_duplicate_preferred_codes(
+        preferred,
+        lexical_forms_by_code,
+        concept_metadata_by_code,
+    )
+    preferred = collapse_semantic_family_preferred_codes(
+        preferred,
+        lexical_forms_by_code,
+        concept_metadata_by_code,
+    )
+    preferred = lexical_tie_break_preferred_codes(
+        term,
+        preferred,
+        lexical_forms_by_code,
+        concept_metadata_by_code,
+    )
+    concept_filtered = concept_type_tie_break_preferred_codes(
+        preferred,
+        concept_metadata_by_code,
+    )
+    concept_filtered = collapse_duplicate_preferred_codes(
+        concept_filtered,
+        lexical_forms_by_code,
+        concept_metadata_by_code,
+    )
+    if concept_filtered != preferred and len(concept_filtered) > 1:
+        concept_filtered = lexical_tie_break_preferred_codes(
+            term,
+            concept_filtered,
+            lexical_forms_by_code,
+            concept_metadata_by_code,
+        )
+    if len(concept_filtered) > 1:
+        concept_filtered = deterministic_single_preferred_code(
+            concept_filtered,
+            concept_metadata_by_code,
+        )
+    return concept_filtered
+
+
 def preferred_mapping_codes(term, method_codes, lexical_forms_by_code, concept_metadata_by_code=None):
     normalized_method_codes = {
         "cui": set(method_codes.get("cui", ()) or ()),
         "string": set(method_codes.get("string", ()) or ()),
         "meddra_map": set(method_codes.get("meddra_map", ()) or ()),
         "snomed_map": set(method_codes.get("snomed_map", ()) or ()),
-        "umls_api": set(method_codes.get("umls_api", ()) or ()),
         "ohdsi": set(method_codes.get("ohdsi", ()) or ()),
+        "medgen": set(method_codes.get("medgen", ()) or ()),
+        "mondo": set(method_codes.get("mondo", ()) or ()),
+        "umls_api": set(method_codes.get("umls_api", ()) or ()),
     }
     if concept_metadata_by_code:
         normalized_method_codes = {
             method_name: active_standard_preferred_codes(codes, concept_metadata_by_code)
             for method_name, codes in normalized_method_codes.items()
         }
+    all_codes = set()
+    for codes in normalized_method_codes.values():
+        all_codes.update(codes)
+    exact_codes = exact_preferred_label_codes(
+        term,
+        all_codes,
+        lexical_forms_by_code,
+        concept_metadata_by_code,
+    )
+    if exact_codes:
+        return finalize_preferred_codes(
+            term,
+            exact_codes,
+            lexical_forms_by_code,
+            concept_metadata_by_code,
+        )
+
     priorities = [
-        "cui",
-        "string",
         "meddra_map",
         "snomed_map",
-        "umls_api",
+        "medgen",
+        "cui",
+        "string",
         "ohdsi",
+        "mondo",
+        "umls_api",
     ]
     best_method = None
     for method_name in priorities:
@@ -1338,8 +1455,10 @@ def preferred_mapping_codes(term, method_codes, lexical_forms_by_code, concept_m
     for codes in (
         normalized_method_codes["meddra_map"],
         normalized_method_codes["snomed_map"],
-        normalized_method_codes["umls_api"],
+        normalized_method_codes["medgen"],
         normalized_method_codes["ohdsi"],
+        normalized_method_codes["mondo"],
+        normalized_method_codes["umls_api"],
         normalized_method_codes["cui"],
         normalized_method_codes["string"],
     ):
@@ -1364,36 +1483,12 @@ def preferred_mapping_codes(term, method_codes, lexical_forms_by_code, concept_m
             preferred = umls_fit_codes
         else:
             return set()
-    if is_specific_subtype_axis_ambiguity(
-        term,
-        preferred,
-        lexical_forms_by_code,
-        concept_metadata_by_code,
-    ):
-        return preferred
-    preferred = lexical_tie_break_preferred_codes(
+    return finalize_preferred_codes(
         term,
         preferred,
         lexical_forms_by_code,
         concept_metadata_by_code,
     )
-    concept_filtered = concept_type_tie_break_preferred_codes(
-        preferred,
-        concept_metadata_by_code,
-    )
-    concept_filtered = collapse_duplicate_preferred_codes(
-        concept_filtered,
-        lexical_forms_by_code,
-        concept_metadata_by_code,
-    )
-    if concept_filtered != preferred and len(concept_filtered) > 1:
-        concept_filtered = lexical_tie_break_preferred_codes(
-            term,
-            concept_filtered,
-            lexical_forms_by_code,
-            concept_metadata_by_code,
-        )
-    return concept_filtered
 
 
 def main():

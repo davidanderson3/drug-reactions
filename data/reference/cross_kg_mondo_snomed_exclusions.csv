@@ -1,0 +1,6 @@
+mondo_id,snomed_code,reason,evidence
+MONDO:0008559,111293003,MONDO disease subtype is not equivalent to generic venous thrombosis,UMLS 2026AA SNOMEDCT_US active preferred term is Venous thrombosis
+MONDO:0005027,18618006,MeSH descriptor entry term conflates aura with epilepsy,UMLS 2026AA MSH PEP atom Aura shares descriptor D004827 with Epilepsy
+MONDO:0002442,111975006,MeSH descriptor entry term conflates an ECG finding with long QT syndrome,UMLS 2026AA MSH PEP atom Electrocardiogram QT Prolonged shares descriptor D008133
+MONDO:0020715,28651003,OMIM entry term conflates orthostatic hypotension with MSA1 susceptibility,UMLS 2026AA OMIM ET 146500 differs from the OMIM preferred disease atom
+MONDO:0700275,399068003,OMIM scope adds hereditary disease to generic prostate cancer,UMLS 2026AA OMIM PT 176807 omits the hereditary qualifier used by MONDO

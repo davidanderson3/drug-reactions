@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import math
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -21,6 +22,59 @@ from _source_requirements import require_sources
 RXNAV_PRODUCT_TTYS = {"SCD", "SBD", "GPCK", "BPCK"}
 PRODUCT_TTY_BUCKETS = ("SCD", "SBD")
 PRODUCT_LOOKUP_SOURCES = {"release", "api", "product-vocab"}
+EDGE_WEIGHT_METHOD = (
+    "OFFSIDES-style PRR 95% lower confidence bound on log scale, "
+    "mapped from PRR lower bound 1..10 to signal_weight 0..1; "
+    "counts use the selected target-ingredient universe"
+)
+OUTPUT_FIELDNAMES = [
+    "ingredient_rxcui",
+    "ingredient_name",
+    "adverse_event_meddra_id",
+    "adverse_event_name",
+    "adverse_event_snomed_codes",
+    "adverse_event_snomed_names",
+    "signal_weight",
+    "signal_weight_method",
+    "scd_rxcuis",
+    "sbd_rxcuis",
+    "drug_labels",
+    "source_rxcuis",
+    "source_combo_drug_labels",
+    "source_co_ingredient_rxcuis",
+    "source_co_ingredient_names",
+    "expanded_brand_names",
+    "matched_faers_drugnames",
+    "matched_faers_prod_ai",
+    "role_codes",
+    "role_case_counts",
+    "supporting_drug_rows",
+    "faers_case_count",
+    "faers_exposed_case_count",
+    "max_incidence_per_1000",
+    "avg_incidence_per_1000",
+    "max_multiple_of_avg",
+    "target_universe_total_exposed_case_count",
+    "target_universe_ingredient_exposed_case_count",
+    "target_universe_comparator_exposed_case_count",
+    "target_universe_reaction_case_count",
+    "target_universe_comparator_reaction_case_count",
+    "target_universe_expected_case_count",
+    "target_universe_observed_expected_ratio",
+    "A",
+    "B",
+    "C",
+    "D",
+    "PRR",
+    "PRR_error",
+    "PRR_lcl_95",
+    "ROR",
+    "mean_reporting_frequency",
+    "comparator_reporting_frequency",
+    "PRR_haldane",
+    "PRR_haldane_error",
+    "PRR_haldane_lcl_95",
+]
 
 
 def as_float(value):
@@ -28,6 +82,104 @@ def as_float(value):
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def format_float(value, digits=6):
+    if value is None:
+        return ""
+    if math.isinf(value):
+        return "inf" if value > 0 else "-inf"
+    return f"{value:.{digits}f}"
+
+
+def clamp(value, lower=0.0, upper=1.0):
+    return max(lower, min(upper, value))
+
+
+def reporting_frequency(event_count, exposed_count):
+    if exposed_count <= 0:
+        return None
+    return event_count / exposed_count
+
+
+def proportional_reporting_ratio(a, b, c, d):
+    exposed_total = a + b
+    comparator_total = c + d
+    if exposed_total <= 0 or comparator_total <= 0:
+        return None
+    exposed_rate = a / exposed_total
+    comparator_rate = c / comparator_total
+    if comparator_rate == 0:
+        return math.inf if exposed_rate > 0 else None
+    return exposed_rate / comparator_rate
+
+
+def prr_log_error(a, b, c, d):
+    exposed_total = a + b
+    comparator_total = c + d
+    if a <= 0 or c <= 0 or exposed_total <= 0 or comparator_total <= 0:
+        return None
+    variance = (1 / a) - (1 / exposed_total) + (1 / c) - (1 / comparator_total)
+    return math.sqrt(max(variance, 0.0))
+
+
+def reporting_odds_ratio(a, b, c, d):
+    if b == 0 or c == 0:
+        return math.inf if a > 0 and d > 0 else None
+    if a == 0 or d == 0:
+        return 0.0
+    return (a * d) / (b * c)
+
+
+def ratio_lcl_95(ratio, error):
+    if ratio is None or error is None or ratio <= 0 or math.isinf(ratio):
+        return None
+    return math.exp(math.log(ratio) - (1.96 * error))
+
+
+def compute_signal_weight(prr, prr_error):
+    """
+    Match the repo's OFFSIDES confidence transform: use the 95% lower
+    confidence bound of PRR, with lower bound 1 -> 0 and 10 -> 1.
+    """
+    if prr is None or prr <= 1.0 or prr_error is None:
+        return 0.0
+    log_lcl = math.log(prr) - (1.96 * prr_error)
+    if log_lcl <= 0:
+        return 0.0
+    return clamp(log_lcl / math.log(10.0))
+
+
+def continuity_corrected_counts(a, b, c, d):
+    counts = (a, b, c, d)
+    if all(value > 0 for value in counts):
+        return counts
+    return tuple(value + 0.5 for value in counts)
+
+
+def compute_disproportionality_stats(a, b, c, d):
+    prr = proportional_reporting_ratio(a, b, c, d)
+    prr_error = prr_log_error(a, b, c, d)
+    prr_lcl = ratio_lcl_95(prr, prr_error)
+    ror = reporting_odds_ratio(a, b, c, d)
+
+    cc_a, cc_b, cc_c, cc_d = continuity_corrected_counts(a, b, c, d)
+    prr_cc = proportional_reporting_ratio(cc_a, cc_b, cc_c, cc_d)
+    prr_cc_error = prr_log_error(cc_a, cc_b, cc_c, cc_d)
+    prr_cc_lcl = ratio_lcl_95(prr_cc, prr_cc_error)
+
+    return {
+        "mean_reporting_frequency": reporting_frequency(a, a + b),
+        "comparator_reporting_frequency": reporting_frequency(c, c + d),
+        "PRR": prr,
+        "PRR_error": prr_error,
+        "PRR_lcl_95": prr_lcl,
+        "ROR": ror,
+        "PRR_haldane": prr_cc,
+        "PRR_haldane_error": prr_cc_error,
+        "PRR_haldane_lcl_95": prr_cc_lcl,
+        "signal_weight": compute_signal_weight(prr_cc, prr_cc_error),
+    }
 
 
 def load_snomed_names_from_mrconso(mrconso_path, target_codes, existing_names=None):
@@ -326,6 +478,7 @@ def main():
     recovered_missing_rxcui = 0
     recovered_filtered_rxcui = 0
     exploded_combo_rows = 0
+    missing_snomed_name_codes = set()
 
     def resolve_product_rxcuis(ingredient_rxcui):
         cached = ingredient_product_rxcuis.get(ingredient_rxcui)
@@ -378,9 +531,8 @@ def main():
             effect_code = (record.get("code") or "").strip()
             effect_name = (record.get("label") or "").strip()
             if not effect_code:
-                fail_missing_data(
-                    f"Missing MedDRA code in input reaction row {input_reactions} ({effect_name or 'unlabeled reaction'})."
-                )
+                skipped_no_meddra += 1
+                continue
             reaction_snomed_codes = [code for code in record.get("snomed_codes") or [] if code]
             for code in reaction_snomed_codes:
                 snomed_codes_needed.add(code)
@@ -503,6 +655,18 @@ def main():
 
     snomed_name_map = load_snomed_names_from_mrconso(args.mrconso, snomed_codes_needed)
 
+    ingredient_exposure_counts = {}
+    reaction_case_counts = {}
+    for row in pair_rows.values():
+        rxcui = row["rxcui"]
+        ingredient_exposure_counts[rxcui] = max(
+            ingredient_exposure_counts.get(rxcui, 0),
+            int(row["faers_exposed_case_count"] or 0),
+        )
+        effect_code = row["effect_meddra_id"]
+        reaction_case_counts[effect_code] = reaction_case_counts.get(effect_code, 0) + int(row["faers_case_count"] or 0)
+    total_exposed_case_count = sum(ingredient_exposure_counts.values())
+
     rows = []
     for row in pair_rows.values():
         snomed_codes = sorted(code for code in row["snomed_codes"] if code)
@@ -511,18 +675,46 @@ def main():
         for code in snomed_codes:
             name = snomed_name_map.get(code, "")
             if not name:
-                fail_missing_data(f"Missing SNOMED concept name for code {code} in UMLS MRCONSO.RRF.")
+                missing_snomed_name_codes.add(code)
+                continue
             if not name or name in seen_snomed_strings:
                 continue
             seen_snomed_strings.add(name)
             snomed_strings.append(name)
+
+        ingredient_exposed_case_count = ingredient_exposure_counts.get(row["rxcui"], 0)
+        pair_case_count = int(row["faers_case_count"] or 0)
+        reaction_case_count = reaction_case_counts.get(row["effect_meddra_id"], 0)
+        comparator_exposed_case_count = max(total_exposed_case_count - ingredient_exposed_case_count, 0)
+        comparator_reaction_case_count = max(reaction_case_count - pair_case_count, 0)
+        a = pair_case_count
+        b = max(ingredient_exposed_case_count - pair_case_count, 0)
+        c = comparator_reaction_case_count
+        d = max(comparator_exposed_case_count - comparator_reaction_case_count, 0)
+        disproportionality = compute_disproportionality_stats(a, b, c, d)
+        expected_case_count = (
+            (ingredient_exposed_case_count * reaction_case_count / total_exposed_case_count)
+            if total_exposed_case_count > 0
+            else None
+        )
+        observed_expected_ratio = (
+            (pair_case_count / expected_case_count)
+            if expected_case_count and expected_case_count > 0
+            else None
+        )
+        ingredient_names = sorted_join(row["ingredient_names"])
         rows.append(
             {
-                "rxcui": row["rxcui"],
+                "ingredient_rxcui": row["rxcui"],
+                "ingredient_name": ingredient_names,
+                "adverse_event_meddra_id": row["effect_meddra_id"],
+                "adverse_event_name": row["effect_name"],
+                "adverse_event_snomed_codes": ", ".join(snomed_codes),
+                "adverse_event_snomed_names": ", ".join(name for name in snomed_strings if name),
+                "signal_weight": format_float(disproportionality["signal_weight"], digits=6),
+                "signal_weight_method": EDGE_WEIGHT_METHOD,
                 "scd_rxcuis": sorted_code_join(row["scd_rxcuis"]),
                 "sbd_rxcuis": sorted_code_join(row["sbd_rxcuis"]),
-                "effect_meddra_id": row["effect_meddra_id"],
-                "effect_name": row["effect_name"],
                 "drug_labels": sorted_join(row["drug_labels"]),
                 "source_rxcuis": sorted_code_join(row["source_rxcuis"]),
                 "source_combo_drug_labels": sorted_join(row["source_combo_drug_labels"]),
@@ -530,7 +722,6 @@ def main():
                 "source_co_ingredient_names": sorted_join(
                     drug_list_resolution["ingredient_name"].get(code, "") for code in row["source_co_ingredient_rxcuis"]
                 ),
-                "ingredient_names": sorted_join(row["ingredient_names"]),
                 "expanded_brand_names": sorted_join(row["expanded_brand_names"]),
                 "matched_faers_drugnames": sorted_join(row["matched_faers_drugnames"]),
                 "matched_faers_prod_ai": sorted_join(row["matched_faers_prod_ai"]),
@@ -548,47 +739,43 @@ def main():
                 "max_multiple_of_avg": (
                     f"{row['max_multiple_of_avg']:.2f}" if row["max_multiple_of_avg"] is not None else ""
                 ),
-                "snomed_codes": ", ".join(snomed_codes),
-                "snomed_strings": ", ".join(name for name in snomed_strings if name),
+                "target_universe_total_exposed_case_count": total_exposed_case_count,
+                "target_universe_ingredient_exposed_case_count": ingredient_exposed_case_count,
+                "target_universe_comparator_exposed_case_count": comparator_exposed_case_count,
+                "target_universe_reaction_case_count": reaction_case_count,
+                "target_universe_comparator_reaction_case_count": comparator_reaction_case_count,
+                "target_universe_expected_case_count": format_float(expected_case_count, digits=6),
+                "target_universe_observed_expected_ratio": format_float(observed_expected_ratio, digits=6),
+                "A": a,
+                "B": b,
+                "C": c,
+                "D": d,
+                "PRR": format_float(disproportionality["PRR"], digits=6),
+                "PRR_error": format_float(disproportionality["PRR_error"], digits=6),
+                "PRR_lcl_95": format_float(disproportionality["PRR_lcl_95"], digits=6),
+                "ROR": format_float(disproportionality["ROR"], digits=6),
+                "mean_reporting_frequency": format_float(
+                    disproportionality["mean_reporting_frequency"], digits=8
+                ),
+                "comparator_reporting_frequency": format_float(
+                    disproportionality["comparator_reporting_frequency"], digits=8
+                ),
+                "PRR_haldane": format_float(disproportionality["PRR_haldane"], digits=6),
+                "PRR_haldane_error": format_float(disproportionality["PRR_haldane_error"], digits=6),
+                "PRR_haldane_lcl_95": format_float(disproportionality["PRR_haldane_lcl_95"], digits=6),
             }
         )
 
     rows.sort(
         key=lambda row: (
             -int(row["faers_case_count"]),
-            row["effect_name"].lower(),
-            row["rxcui"],
+            row["adverse_event_name"].lower(),
+            row["ingredient_rxcui"],
         )
     )
 
-    fieldnames = [
-        "rxcui",
-        "scd_rxcuis",
-        "sbd_rxcuis",
-        "effect_meddra_id",
-        "effect_name",
-        "drug_labels",
-        "source_rxcuis",
-        "source_combo_drug_labels",
-        "source_co_ingredient_rxcuis",
-        "source_co_ingredient_names",
-        "ingredient_names",
-        "expanded_brand_names",
-        "matched_faers_drugnames",
-        "matched_faers_prod_ai",
-        "role_codes",
-        "role_case_counts",
-        "supporting_drug_rows",
-        "faers_case_count",
-        "faers_exposed_case_count",
-        "max_incidence_per_1000",
-        "avg_incidence_per_1000",
-        "max_multiple_of_avg",
-        "snomed_codes",
-        "snomed_strings",
-    ]
     with open(args.output, "w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames, delimiter="\t")
+        writer = csv.DictWriter(f, fieldnames=OUTPUT_FIELDNAMES, delimiter="\t")
         writer.writeheader()
         writer.writerows(rows)
 
@@ -596,6 +783,8 @@ def main():
     print(f"Product lookup source: {args.product_lookup_source}")
     print(f"Allowed ingredient RxCUIs resolved from drug list: {len(allowed_rxcuis)}")
     print(f"Exploded combo drug rows to ingredient RxCUIs: {exploded_combo_rows}")
+    print(f"Skipped reaction rows without MedDRA code: {skipped_no_meddra}")
+    print(f"SNOMED codes missing names in MRCONSO: {len(missing_snomed_name_codes)}")
     print(f"Exported unique RXCUI/MedDRA pairs: {len(rows)}")
     print(f"Wrote: {args.output}")
 

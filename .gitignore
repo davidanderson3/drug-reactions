@@ -1,9 +1,13 @@
 .DS_Store
+# macOS AppleDouble metadata files at any directory depth.
+._*
 .zsh_history
 data/raw/*
 data/reference/mappings*
 data/reference/ohdsi*
-outputs/*
+# Generated artifacts at any directory depth; source scripts remain tracked.
+**/outputs/
+nSIDES for REAL-KG
 nSIDES for REAL-KG/*
 tools/*
 SnomedCT_ManagedServiceUS_PRODUCTION_US1000124_20260301T120000Z*
@@ -12,3 +16,5 @@ _unmatched_choices.tsv
 pipelines/archive
 offsides
 onsides
+
+vocabulary_download_v5_*.zip

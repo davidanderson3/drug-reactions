@@ -1,0 +1,5 @@
+Drug,RxCUI,Ingredient,AliasType,Source,PublishedDate,ProductRxCUI,SetID,Title
+DULAGLUTIDE,1551291,dulaglutide,manual_ingredient,Manual,2026-06-03,,,DULAGLUTIDE
+EXENATIDE,60548,exenatide,manual_ingredient,Manual,2026-06-03,,,EXENATIDE
+LIRAGLUTIDE,475968,liraglutide,manual_ingredient,Manual,2026-06-03,,,LIRAGLUTIDE
+SEMAGLUTIDE,1991302,semaglutide,manual_ingredient,Manual,2026-06-03,,,SEMAGLUTIDE

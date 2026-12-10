@@ -93,18 +93,38 @@ def select_drug_group(item, preferred_rxcuis=None):
     return None, "", "", []
 
 
+MEDDRA_DISPLAY_NAME_OVERRIDES = {
+    "10083622": "Attention deficit hyperactivity disorder",
+}
+
+
 def reaction_display_code(reaction):
     matches = reaction.get("meddra_matches") or []
-    pt_code = None
-    llt_code = None
-    for match in matches:
-        tty = match.get("tty")
-        code = match.get("code")
-        if tty == "PT" and not pt_code:
-            pt_code = code
-        if tty == "LLT" and not llt_code:
-            llt_code = code
-    return pt_code or llt_code or ""
+    reaction_term = norm_key(reaction.get("pt") or "")
+
+    def rank(match):
+        exact_text = norm_key(match.get("str") or "") == reaction_term
+        tty = (match.get("tty") or "").strip()
+        code = (match.get("code") or "").strip()
+        return (
+            0 if exact_text else 1,
+            {"PT": 0, "LLT": 1}.get(tty, 2),
+            not code.isdigit(),
+            code,
+        )
+
+    ranked = sorted(
+        (match for match in matches if (match.get("code") or "").strip()),
+        key=rank,
+    )
+    return (ranked[0].get("code") or "").strip() if ranked else ""
+
+
+def reaction_display_label(reaction, code):
+    return MEDDRA_DISPLAY_NAME_OVERRIDES.get(
+        code,
+        (reaction.get("pt") or "").strip(),
+    )
 
 
 def snomed_codes(reaction):
@@ -359,11 +379,12 @@ def main():
                 if not pt:
                     continue
                 code = reaction_display_code(reaction)
+                reaction_label = reaction_display_label(reaction, code)
                 if code and code in indication_codes:
                     continue
                 if pt.strip().lower() in indication_text:
                     continue
-                key = f"{pt}||{code}"
+                key = f"{reaction_label or pt}||{code}"
                 if key in seen:
                     continue
                 seen.add(key)

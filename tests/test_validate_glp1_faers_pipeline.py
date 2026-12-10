@@ -19,13 +19,27 @@ from validate_glp1_faers_pipeline import (  # noqa: E402
 
 
 class ValidateGlp1FaersPipelineTests(unittest.TestCase):
+    def test_reviewed_without_preferred_snomed_is_not_unmatched(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mapped_path = Path(tmpdir) / "mapped.tsv"
+            mapped_path.write_text(
+                "effect_meddra_id\tpreferred_mapping_codes\tmapping_decision\n"
+                "1\t\tmanual_review_no_map\n"
+                "2\t\tno_retained_snomed_map\n",
+                encoding="utf-8",
+            )
+            metrics = compute_mapped_metrics(mapped_path)
+
+        self.assertEqual(metrics["unmatched_rows"], 1)
+        self.assertEqual(metrics["unmatched_concepts"], 1)
+
     def test_overlay_helper_rejects_canonical_glp1_output_by_default(self):
         with self.assertRaises(SystemExit):
-            assert_safe_overlay_output("outputs/tables/glp1_target_faers_mapped.tsv")
+            assert_safe_overlay_output("outputs/tables/faers_glp1_report_mapped.csv")
 
     def test_overlay_helper_allows_canonical_glp1_output_when_explicitly_overridden(self):
         assert_safe_overlay_output(
-            "outputs/tables/glp1_target_faers_mapped.tsv",
+            "outputs/tables/faers_glp1_report_mapped.csv",
             allow_canonical_overwrite=True,
         )
 
@@ -74,7 +88,7 @@ class ValidateGlp1FaersPipelineTests(unittest.TestCase):
         html = (
             "<table><tbody>"
             "<tr><td>Preferred mappings present</td><td>4325</td><td>82.6%</td></tr>"
-            "<tr><td>Concepts with multiple preferred mappings</td><td>18</td><td>0.3%</td></tr>"
+            "<tr><td>Codes with multiple preferred mappings</td><td>18</td><td>0.3%</td></tr>"
             "<tr><td>Unmatched</td><td>912</td><td>17.4%</td></tr>"
             "</tbody></table>"
         )
@@ -98,7 +112,7 @@ class ValidateGlp1FaersPipelineTests(unittest.TestCase):
                         "<h2>All Unmatched MedDRA Codes</h2>",
                         "<table><tbody>",
                         "<tr><td>Preferred mappings present</td><td>4325</td><td>82.6%</td></tr>",
-                        "<tr><td>Concepts with multiple preferred mappings</td><td>18</td><td>0.3%</td></tr>",
+                        "<tr><td>Codes with multiple preferred mappings</td><td>18</td><td>0.3%</td></tr>",
                         "<tr><td>Unmatched</td><td>912</td><td>17.4%</td></tr>",
                         "</tbody></table>",
                     ]

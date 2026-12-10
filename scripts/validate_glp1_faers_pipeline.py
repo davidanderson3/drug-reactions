@@ -70,6 +70,15 @@ def split_codes(value):
     ]
 
 
+def has_manual_review_disposition(row):
+    decision = (row.get("mapping_decision") or "").strip()
+    return decision == "accepted_manual_review" or decision.startswith("manual_review_")
+
+
+def is_unmatched_row(row):
+    return not (row.get("preferred_mapping_codes") or "").strip() and not has_manual_review_disposition(row)
+
+
 def compute_mapped_metrics(mapped_tsv_path):
     mapped_tsv_path = Path(mapped_tsv_path)
     delimiter = "\t" if mapped_tsv_path.suffix.lower() == ".tsv" else ","
@@ -80,11 +89,8 @@ def compute_mapped_metrics(mapped_tsv_path):
 
     concept_status = {}
     for row in rows:
-        concept_key = (
-            (row.get("effect_meddra_id") or "").strip(),
-            (row.get("effect_name") or "").strip(),
-        )
-        if concept_key == ("", ""):
+        concept_key = (row.get("effect_meddra_id") or "").strip()
+        if not concept_key:
             continue
         status = concept_status.setdefault(
             concept_key,
@@ -98,9 +104,7 @@ def compute_mapped_metrics(mapped_tsv_path):
             status["preferred_concepts"] = True
         if len(split_codes(row.get("preferred_mapping_codes"))) > 1:
             status["multiple_preferred_concepts"] = True
-        if not (row.get("preferred_mapping_codes") or "").strip() and not (
-            row.get("mdr_parent_snomed_code") or ""
-        ).strip():
+        if is_unmatched_row(row):
             status["unmatched_concepts"] = True
 
     preferred_rows = sum(
@@ -109,9 +113,7 @@ def compute_mapped_metrics(mapped_tsv_path):
     multiple_preferred_rows = sum(
         1 for row in rows if len(split_codes(row.get("preferred_mapping_codes"))) > 1
     )
-    unmatched_rows = sum(
-        1 for row in rows if not (row.get("preferred_mapping_codes") or "").strip()
-    )
+    unmatched_rows = sum(1 for row in rows if is_unmatched_row(row))
     return {
         "total_rows": len(rows),
         "preferred_rows": preferred_rows,
@@ -171,7 +173,7 @@ def validate_mapped_metrics(metrics, config):
 def extract_report_summary_metrics(report_html):
     labels = {
         "preferred_concepts": "Preferred mappings present",
-        "multiple_preferred_concepts": "Concepts with multiple preferred mappings",
+        "multiple_preferred_concepts": "Codes with multiple preferred mappings",
         "unmatched_concepts": "Unmatched",
     }
     metrics = {}

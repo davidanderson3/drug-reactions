@@ -1,0 +1,280 @@
+SNOMED-CT 102556003: Pain in upper limb
+SNOMED-CT 102589003: Atypical chest pain
+SNOMED-CT 102594003: Electrocardiogram abnormal
+SNOMED-CT 103281005: Sensation of blocked ear
+SNOMED-CT 10509002: Acute bronchitis
+SNOMED-CT 10601006: Pain in lower limb
+SNOMED-CT 11092001: Sinus tachycardia
+SNOMED-CT 111843007: Viral gastroenteritis
+SNOMED-CT 11833005: Dry cough
+SNOMED-CT 12063002: Rectal hemorrhage
+SNOMED-CT 128045006: Cellulitis
+SNOMED-CT 128276007: Cellulitis of foot
+SNOMED-CT 128477000: Abscess
+SNOMED-CT 13600006: Folliculitis
+SNOMED-CT 139394000: Nocturia
+SNOMED-CT 14140009: Hyperkalemia
+SNOMED-CT 14560005: Dermal mycosis
+SNOMED-CT 14669001: Acute kidney injury
+SNOMED-CT 14760008: Constipation
+SNOMED-CT 1539003: Acquired trigger finger
+SNOMED-CT 15805002: Acute sinusitis
+SNOMED-CT 16001004: Otalgia
+SNOMED-CT 161816004: Vaginal irritation
+SNOMED-CT 161818003: Vulval irritation
+SNOMED-CT 161891005: Backache
+SNOMED-CT 161894002: C/O - low back pain
+SNOMED-CT 161898004: Falls
+SNOMED-CT 161923004: Productive cough -clear sputum
+SNOMED-CT 161924005: Productive cough -green sputum
+SNOMED-CT 161939006: Dyspnea on moderate exertion
+SNOMED-CT 161940008: Dyspnea on mild exertion
+SNOMED-CT 162031009: Indigestion
+SNOMED-CT 162116003: Increased frequency of urination
+SNOMED-CT 162156001: Vaginal discharge symptom
+SNOMED-CT 162218007: Stress-related problem
+SNOMED-CT 162290004: Dry eyes
+SNOMED-CT 162356005: Earache symptom
+SNOMED-CT 162397003: Pain in throat
+SNOMED-CT 162415008: C/O: a rash
+SNOMED-CT 162781005: O/E - edema of ankles
+SNOMED-CT 162894004: O/E - expiratory wheeze
+SNOMED-CT 162965007: O/E - coarse crepitations
+SNOMED-CT 163000006: On examination - pulse irregularly irregular
+SNOMED-CT 163107006: On examination - right posterior tibial pulse absent
+SNOMED-CT 163109009: On examination - right dorsalis pedis pulse absent
+SNOMED-CT 163119003: On examination - left posterior tibial pulse absent
+SNOMED-CT 163121008: On examination - left dorsalis pedis absent
+SNOMED-CT 16331000: Heartburn
+SNOMED-CT 163745001: O/E - vibration sense reduced
+SNOMED-CT 163746000: O/E - vibration sense absent
+SNOMED-CT 164226003: O/E - wax in auditory canal
+SNOMED-CT 164323008: O/E - dry skin
+SNOMED-CT 164620004: O/E - a lump
+SNOMED-CT 164735009: Fundoscopy abnormal
+SNOMED-CT 166603001: Liver function tests outside reference range
+SNOMED-CT 167222005: Abnormal urinalysis
+SNOMED-CT 167274008: Urine protein test = trace
+SNOMED-CT 167275009: Urine protein test = +
+SNOMED-CT 167276005: Urine protein test = ++
+SNOMED-CT 167277001: Urine protein test = +++
+SNOMED-CT 167288007: Urine ketone test = trace
+SNOMED-CT 167289004: Urine ketone test = +
+SNOMED-CT 167298001: Trace of non-hemolyzed blood detected in urine
+SNOMED-CT 167299009: Trace of hemolyzed blood detected in urine
+SNOMED-CT 167300001: Urine blood test = +
+SNOMED-CT 167301002: Urine blood test = ++
+SNOMED-CT 167302009: Urine blood test = +++
+SNOMED-CT 167582007: Urine microalbumin detected
+SNOMED-CT 170635006: Asthma not disturbing sleep
+SNOMED-CT 170638008: Asthma not limiting activities
+SNOMED-CT 17741008: Acute tonsillitis
+SNOMED-CT 18070006: Impacted cerumen
+SNOMED-CT 190633005: Folic acid deficiency
+SNOMED-CT 190634004: Cobalamin deficiency
+SNOMED-CT 193462001: Insomnia
+SNOMED-CT 194355000: Benign paroxysmal positional vertigo or nystagmus
+SNOMED-CT 195742007: Acute lower respiratory tract infection
+SNOMED-CT 195951007: Acute exacerbation of chronic obstructive pulmonary disease
+SNOMED-CT 195967001: Asthma
+SNOMED-CT 197927001: Recurrent urinary tract infection
+SNOMED-CT 19824006: Infection of skin and/or subcutaneous tissue
+SNOMED-CT 201091002: Skin tag
+SNOMED-CT 201101007: Actinic keratosis
+SNOMED-CT 201108001: Ingrowing great toenail
+SNOMED-CT 202482009: Pain of joint of wrist
+SNOMED-CT 202855006: Lateral epicondylitis
+SNOMED-CT 21522001: Abdominal pain
+SNOMED-CT 224960004: Tired
+SNOMED-CT 235919008: Gallstone
+SNOMED-CT 239873007: Osteoarthritis of knee
+SNOMED-CT 239960007: Impingement syndrome of shoulder region
+SNOMED-CT 240708000: Penile candidiasis
+SNOMED-CT 24184005: Increased blood pressure
+SNOMED-CT 247373008: Ankle pain
+SNOMED-CT 247398009: Neuropathic pain
+SNOMED-CT 248427009: Fever symptoms
+SNOMED-CT 248480008: Leg swelling symptom
+SNOMED-CT 248490000: Bloating symptom
+SNOMED-CT 249274008: Urinary symptoms
+SNOMED-CT 249366005: Bleeding from nose
+SNOMED-CT 249519007: Diarrhea and vomiting
+SNOMED-CT 25064002: Headache
+SNOMED-CT 25374005: Gastroenteritis
+SNOMED-CT 254671003: Infection of sebaceous cyst
+SNOMED-CT 262550002: Infected insect bite
+SNOMED-CT 26284000: Ulcer of mouth
+SNOMED-CT 266158001: Candidal intertrigo
+SNOMED-CT 267032009: Tired all the time
+SNOMED-CT 267036007: Dyspnea
+SNOMED-CT 267038008: Edema
+SNOMED-CT 267039000: Swollen ankle region
+SNOMED-CT 267060006: Diarrhea symptom
+SNOMED-CT 267102003: Sore throat
+SNOMED-CT 267104002: C/O: a pain
+SNOMED-CT 271350002: Urine micr.:leukocytes present
+SNOMED-CT 271739002: Wax in ear canal
+SNOMED-CT 271807003: Eruption
+SNOMED-CT 271857006: Loin pain
+SNOMED-CT 272027003: C/O - a headache
+SNOMED-CT 272039006: C/O - cough
+SNOMED-CT 272047006: C/O - loin pain
+"SNOMED-CT 275297005: Diarrhea and vomiting, symptom"
+SNOMED-CT 275498002: Respiratory tract infection
+SNOMED-CT 275741008: Leukocytes in urine
+SNOMED-CT 275952008: O/E wound healing delayed
+SNOMED-CT 275954009: O/E - irregular pulse
+SNOMED-CT 279039007: Low back pain
+SNOMED-CT 279069000: Musculoskeletal pain
+SNOMED-CT 279333002: Pruritic disorder
+SNOMED-CT 281245003: Musculoskeletal chest pain
+SNOMED-CT 281794004: Viral upper respiratory tract infection
+SNOMED-CT 284523002: Persistent cough
+SNOMED-CT 285365001: Pain in toe
+SNOMED-CT 28651003: Orthostatic hypotension
+SNOMED-CT 28743005: Productive cough
+SNOMED-CT 289530006: Vaginal bleeding
+SNOMED-CT 29738008: Proteinuria
+SNOMED-CT 29857009: Chest pain
+SNOMED-CT 299709002: Dental abscess
+SNOMED-CT 299989006: Infection of toe
+SNOMED-CT 300359004: Finding of vomiting
+SNOMED-CT 300471006: Finding of frequency of urination
+SNOMED-CT 300954003: Pain in calf
+SNOMED-CT 302866003: Hypoglycemia
+SNOMED-CT 304386008: O/E - itchy rash
+SNOMED-CT 308072006: On examination absent right foot pulse
+SNOMED-CT 308073001: On examination absent left foot pulse
+SNOMED-CT 308078005: O/E - Vibration sense of right foot abnormal
+SNOMED-CT 308080004: O/E - Vibration sense of left foot abnormal
+SNOMED-CT 308923001: Eye symptom
+SNOMED-CT 30989003: Knee pain
+SNOMED-CT 312894000: Osteopenia
+SNOMED-CT 312975006: Microalbuminuria
+SNOMED-CT 3135009: Otitis externa
+SNOMED-CT 314137006: Nitrite detected in urine
+SNOMED-CT 314938000: Poor sleep pattern
+SNOMED-CT 34014006: Viral disease
+SNOMED-CT 34436003: Blood in urine
+SNOMED-CT 34713006: Vitamin D deficiency
+SNOMED-CT 35489007: Depressive disorder
+SNOMED-CT 35678005: Pain of multiple joints
+SNOMED-CT 363746003: Acute pharyngitis
+SNOMED-CT 36689008: Acute pyelonephritis
+SNOMED-CT 366979004: Depressed mood
+SNOMED-CT 367391008: Malaise
+SNOMED-CT 370204008: Asthma causes daytime symptoms most days
+SNOMED-CT 370208006: Asthma never causes daytime symptoms
+SNOMED-CT 38276004: Multiple symptoms
+SNOMED-CT 386705008: Lightheadedness
+SNOMED-CT 38822007: Cystitis
+SNOMED-CT 390932001: 10g monofilament sensation absent
+SNOMED-CT 391120009: Medical Research Council Dyspnoea scale grade 1
+SNOMED-CT 391123006: Medical Research Council Dyspnoea scale grade 2
+SNOMED-CT 391124000: Medical Research Council Dyspnoea scale grade 3
+SNOMED-CT 391125004: Medical Research Council Dyspnoea scale grade 4
+SNOMED-CT 394667006: 10g monofilament sensation R foot abnormal
+SNOMED-CT 394668001: 10g monofilament sensation L foot abnormal
+SNOMED-CT 394712000: Urine leukocyte test = +
+SNOMED-CT 394713005: Urine leukocyte test = ++
+SNOMED-CT 394714004: Urine leukocyte test = +++
+SNOMED-CT 395149007: O/E - vibration sense left foot reduced
+SNOMED-CT 395150007: O/E - vibration sense right foot reduced
+SNOMED-CT 396275006: Osteoarthritis
+SNOMED-CT 397881000: Diverticular disease
+SNOMED-CT 398032003: Loose stool
+SNOMED-CT 398838000: Senile hyperkeratosis
+SNOMED-CT 399114005: Adhesive capsulitis of shoulder
+SNOMED-CT 399153001: Vertigo
+SNOMED-CT 400010006: Melanocytic nevus of skin
+SNOMED-CT 401314000: Acute non-ST segment elevation myocardial infarction
+SNOMED-CT 404640003: Dizziness
+SNOMED-CT 405737000: Pharyngitis
+SNOMED-CT 40739000: Dysphagia
+SNOMED-CT 407558007: O/E - Vibration sense of right foot absent
+SNOMED-CT 407562001: O/E - vibration sense of left foot absent
+SNOMED-CT 41446000: Blepharitis
+SNOMED-CT 414916001: Obesity
+SNOMED-CT 414941008: Onychomycosis
+SNOMED-CT 416675009: Furuncle
+SNOMED-CT 419603000: Epidermoid cyst of skin
+SNOMED-CT 422400008: Vomiting
+SNOMED-CT 422587007: Nausea
+SNOMED-CT 42343007: Congestive heart failure
+SNOMED-CT 43116000: Eczema
+SNOMED-CT 43364001: Abdominal discomfort
+SNOMED-CT 44186003: Dyssomnia
+SNOMED-CT 444646006: Paronychia of finger
+SNOMED-CT 44882003: Balanitis
+SNOMED-CT 449710006: Cellulitis of lower limb
+SNOMED-CT 449917004: Cramp in lower limb
+SNOMED-CT 45326000: Pain of shoulder region
+SNOMED-CT 4556007: Gastritis
+SNOMED-CT 473327001: Complaining of erectile dysfunction
+SNOMED-CT 47382004: Dermatophytosis
+SNOMED-CT 4740000: Herpes zoster
+SNOMED-CT 47933007: Foot pain
+SNOMED-CT 48167000: Amnesia
+SNOMED-CT 49218002: Pain of hip region
+SNOMED-CT 49650001: Dysuria
+SNOMED-CT 49727002: Cough
+SNOMED-CT 50219008: Hoarse
+SNOMED-CT 50417007: Lower respiratory tract infection
+SNOMED-CT 50563003: Seborrheic dermatitis
+SNOMED-CT 52613005: Excessive sweating
+SNOMED-CT 53057004: Hand pain
+SNOMED-CT 53430007: Pain of breast
+SNOMED-CT 53726008: Acute conjunctivitis
+SNOMED-CT 54150009: Upper respiratory infection
+SNOMED-CT 54586004: Lower abdominal pain
+SNOMED-CT 56018004: Wheezing
+SNOMED-CT 56713002: Dysfunction of eustachian tube
+SNOMED-CT 57054005: Acute myocardial infarction
+SNOMED-CT 57676002: Pain of joint
+SNOMED-CT 58759008: Intertrigo
+SNOMED-CT 59621000: Essential hypertension
+SNOMED-CT 6020002: Tinea pedis
+SNOMED-CT 60845006: Dyspnea on exertion
+SNOMED-CT 60862001: Tinnitus
+SNOMED-CT 62315008: Diarrhea
+SNOMED-CT 62507009: Pins and needles
+SNOMED-CT 64379006: Decrease in appetite
+SNOMED-CT 6471006: Suicidal thoughts
+SNOMED-CT 65363002: Otitis media
+SNOMED-CT 68496003: Polyp of colon
+SNOMED-CT 68566005: Urinary tract infectious disease
+SNOMED-CT 68962001: Muscle pain
+SNOMED-CT 70153002: Hemorrhoids
+SNOMED-CT 703938007: Inflammatory dermatosis
+SNOMED-CT 708038006: Acute exacerbation of asthma
+SNOMED-CT 72042002: Incontinence of feces
+SNOMED-CT 72605008: Candidal vulvovaginitis
+SNOMED-CT 72866009: Varicose veins of lower extremity
+SNOMED-CT 72934000: Candidiasis of vagina
+SNOMED-CT 74323005: Pain of elbow region
+SNOMED-CT 75088002: Urgent desire to urinate
+SNOMED-CT 7674000: Greater trochanteric pain syndrome
+SNOMED-CT 7766007: Cloudy urine
+SNOMED-CT 78048006: Candidiasis
+SNOMED-CT 78275009: Obstructive sleep apnea syndrome
+SNOMED-CT 79740000: Candidiasis of mouth
+SNOMED-CT 79922009: Epigastric pain
+SNOMED-CT 80313002: Palpitations
+SNOMED-CT 80394007: Hyperglycemia
+SNOMED-CT 81680005: Neck pain
+SNOMED-CT 82991003: Generalized aches and pains
+SNOMED-CT 83132003: Upper abdominal pain
+SNOMED-CT 840539006: COVID-19
+SNOMED-CT 84089009: Hiatal hernia
+SNOMED-CT 84229001: Fatigue
+SNOMED-CT 860914002: Erectile dysfunction
+SNOMED-CT 86981007: Infective otitis externa
+SNOMED-CT 8769003: Abnormal urine odor
+SNOMED-CT 88111009: Altered bowel function
+SNOMED-CT 89164003: Breast lump
+SNOMED-CT 90176007: Tonsillitis
+SNOMED-CT 91302008: Sepsis
+SNOMED-CT 95324001: Skin lesion
+SNOMED-CT 95345008: Ulcer of foot
+SNOMED-CT 95570007: Kidney stone
+SNOMED-CT 95891005: Influenza-like illness

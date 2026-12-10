@@ -255,7 +255,7 @@ class SnomedCombinedCoverageTests(unittest.TestCase):
 
         self.assertEqual(preferred, set())
 
-    def test_preferred_mapping_preserves_true_subtype_axis_ambiguity(self):
+    def test_preferred_mapping_resolves_true_subtype_axis_ambiguity(self):
         preferred = preferred_mapping_codes(
             "Pneumatosis intestinalis",
             {
@@ -276,7 +276,7 @@ class SnomedCombinedCoverageTests(unittest.TestCase):
             },
         )
 
-        self.assertEqual(preferred, {"721656007", "721675002"})
+        self.assertEqual(preferred, {"721656007"})
 
     def test_preferred_mapping_prefers_active_standard_code_over_deprecated_duplicates(self):
         preferred = preferred_mapping_codes(
@@ -319,6 +319,77 @@ class SnomedCombinedCoverageTests(unittest.TestCase):
         )
 
         self.assertEqual(preferred, {"394656005"})
+
+    def test_preferred_mapping_prefers_exact_preferred_label_over_narrow_synonym_match(self):
+        preferred = preferred_mapping_codes(
+            "Discomfort",
+            {
+                "cui": {"87128005", "247347003"},
+                "string": {"87128005", "247347003"},
+                "meddra_map": set(),
+                "snomed_map": set(),
+                "ohdsi": set(),
+            },
+            {
+                "87128005": (
+                    ("Sensory discomfort", "preferred"),
+                    ("Discomfort", "synonym"),
+                ),
+                "247347003": (("Discomfort", "preferred"),),
+            },
+            {
+                "87128005": {
+                    "concept_name": "Sensory discomfort",
+                    "domain_id": "Condition",
+                    "concept_class_id": "Clinical Finding",
+                    "standard_concept": "S",
+                    "invalid_reason": "",
+                },
+                "247347003": {
+                    "concept_name": "Discomfort",
+                    "domain_id": "Condition",
+                    "concept_class_id": "Clinical Finding",
+                    "standard_concept": "S",
+                    "invalid_reason": "",
+                },
+            },
+        )
+
+        self.assertEqual(preferred, {"247347003"})
+
+    def test_preferred_mapping_prefers_curated_meddra_map_over_string_only_subtype(self):
+        preferred = preferred_mapping_codes(
+            "Papillary thyroid cancer",
+            {
+                "cui": set(),
+                "string": {"4797003"},
+                "meddra_map": {"255029007"},
+                "snomed_map": set(),
+                "ohdsi": set(),
+            },
+            {
+                "4797003": (("Papillary adenocarcinoma", "preferred"),),
+                "255029007": (("Papillary thyroid carcinoma", "preferred"),),
+            },
+            {
+                "4797003": {
+                    "concept_name": "Papillary adenocarcinoma",
+                    "domain_id": "Condition",
+                    "concept_class_id": "Disorder",
+                    "standard_concept": "S",
+                    "invalid_reason": "",
+                },
+                "255029007": {
+                    "concept_name": "Papillary thyroid carcinoma",
+                    "domain_id": "Condition",
+                    "concept_class_id": "Disorder",
+                    "standard_concept": "S",
+                    "invalid_reason": "",
+                },
+            },
+        )
+
+        self.assertEqual(preferred, {"255029007"})
 
 
 if __name__ == "__main__":

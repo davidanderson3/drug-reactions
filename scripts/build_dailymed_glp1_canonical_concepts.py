@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import argparse
 import csv
 import re
 from collections import defaultdict
@@ -585,6 +586,14 @@ def mapping_for_canonical(bucket, term, mapping_lookup):
 
 def decide_raw_concept(bucket, term):
     term = (term or "").strip()
+    if bucket not in BUCKET_TO_TYPE:
+        return {
+            "decision": "drop",
+            "canonical_term": "",
+            "canonical_bucket": "",
+            "concept_type": "",
+            "decision_reason": f"Drop unsupported section bucket from canonical GLP-1 label review: {bucket}.",
+        }
     concept_type = BUCKET_TO_TYPE[bucket]
 
     if bucket == "Boxed warnings":
@@ -1306,10 +1315,25 @@ def select_columns(rows, fieldnames):
     return output
 
 
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Build reviewed canonical DailyMed GLP-1 concepts from raw label-concept rows."
+    )
+    parser.add_argument("--reference", type=Path, default=REFERENCE_PATH)
+    parser.add_argument("--concepts", type=Path, default=CONCEPTS_PATH)
+    parser.add_argument("--full-labels", type=Path, default=FULL_LABELS_PATH)
+    parser.add_argument("--decisions-out", type=Path, default=DECISIONS_PATH)
+    parser.add_argument("--by-label-out", type=Path, default=BY_LABEL_PATH)
+    parser.add_argument("--by-label-core-out", type=Path, default=BY_LABEL_CORE_PATH)
+    parser.add_argument("--canonical-out", type=Path, default=CANONICAL_PATH)
+    return parser.parse_args()
+
+
 def main():
-    reference_products = load_reference_products(REFERENCE_PATH)
-    concept_rows = load_csv(CONCEPTS_PATH)
-    full_label_rows = load_csv(FULL_LABELS_PATH)
+    args = parse_args()
+    reference_products = load_reference_products(args.reference)
+    concept_rows = load_csv(args.concepts)
+    full_label_rows = load_csv(args.full_labels)
 
     decision_rows = build_decision_rows(concept_rows)
     current_rows = canonical_rows_from_current_concepts(reference_products, concept_rows)
@@ -1321,7 +1345,7 @@ def main():
     canonical_rows = aggregate_canonical_rows(by_label_rows)
 
     write_csv(
-        DECISIONS_PATH,
+        args.decisions_out,
         [
             "raw_bucket",
             "raw_term",
@@ -1353,7 +1377,7 @@ def main():
         "mapping_quality_rating",
     ]
     write_csv(
-        BY_LABEL_PATH,
+        args.by_label_out,
         [
             "ingredient_id",
             "ingredient_name",
@@ -1375,12 +1399,12 @@ def main():
         by_label_output,
     )
     write_csv(
-        BY_LABEL_CORE_PATH,
+        args.by_label_core_out,
         by_label_core_fields,
         select_columns(by_label_output, by_label_core_fields),
     )
     write_csv(
-        CANONICAL_PATH,
+        args.canonical_out,
         [
             "canonical_term",
             "concept_bucket",
@@ -1401,10 +1425,10 @@ def main():
     print(f"Decision rows: {len(decision_rows)}")
     print(f"Canonical per-label rows: {len(by_label_rows)}")
     print(f"Canonical unique concepts: {len(canonical_rows)}")
-    print(f"Wrote: {DECISIONS_PATH}")
-    print(f"Wrote: {BY_LABEL_PATH}")
-    print(f"Wrote: {BY_LABEL_CORE_PATH}")
-    print(f"Wrote: {CANONICAL_PATH}")
+    print(f"Wrote: {args.decisions_out}")
+    print(f"Wrote: {args.by_label_out}")
+    print(f"Wrote: {args.by_label_core_out}")
+    print(f"Wrote: {args.canonical_out}")
 
 
 if __name__ == "__main__":

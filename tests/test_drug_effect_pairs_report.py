@@ -33,7 +33,10 @@ from build_drug_effect_pairs_snomed_report import (  # noqa: E402
     render_unmatched_recovery_section_html,
     render_unmatched_reason_summary_html,
     render_worst_mappings_section,
+    load_bridge_coverage_summary,
+    load_bridge_coverage_summary_from_rows,
     row_matches_mapping_source,
+    row_is_unmatched,
     source_support_summary,
     unmatched_recovery_recommendation,
     write_unmatched_choice_file,
@@ -41,6 +44,32 @@ from build_drug_effect_pairs_snomed_report import (  # noqa: E402
 
 
 class DrugEffectPairsReportTests(unittest.TestCase):
+    def test_manual_review_dispositions_are_not_counted_as_unmatched(self):
+        self.assertFalse(
+            row_is_unmatched(
+                {
+                    "preferred_mapping_codes": "",
+                    "mapping_decision": "manual_review_no_map",
+                }
+            )
+        )
+        self.assertFalse(
+            row_is_unmatched(
+                {
+                    "preferred_mapping_codes": "",
+                    "mapping_decision": "manual_review_wrong_vocabulary",
+                }
+            )
+        )
+        self.assertTrue(
+            row_is_unmatched(
+                {
+                    "preferred_mapping_codes": "",
+                    "mapping_decision": "no_retained_snomed_map",
+                }
+            )
+        )
+
     def test_apply_local_umls_only_confidence_floor_demotes_non_exactish_local_umls_only_row(self):
         adjusted_rows, adjusted_row_count, adjusted_concept_count = apply_local_umls_only_confidence_floor(
             [
@@ -1204,6 +1233,20 @@ class DrugEffectPairsReportTests(unittest.TestCase):
 
         self.assertFalse(row_matches_mapping_source(row, "umls_api_codes"))
 
+    def test_manual_source_requires_manual_mapping_decision(self):
+        automatic_row_with_legacy_basis = {
+            "preferred_mapping_codes": "123",
+            "mapping_decision": "accepted_automatic",
+            "meddra_snomed_mapping_confidence_basis": "Manual review override; single preferred code retained",
+        }
+        reviewed_row = {
+            "preferred_mapping_codes": "123",
+            "mapping_decision": "accepted_manual_review",
+        }
+
+        self.assertFalse(row_matches_mapping_source(automatic_row_with_legacy_basis, "manual_review"))
+        self.assertTrue(row_matches_mapping_source(reviewed_row, "manual_review"))
+
     def test_mapping_quality_rating_uses_explicit_value_or_score_fallback(self):
         explicit_row = {
             "meddra_snomed_mapping_quality_rating": "9",
@@ -1243,6 +1286,25 @@ class DrugEffectPairsReportTests(unittest.TestCase):
         self.assertIn("source_codes", headers)
         self.assertIn("248132003", cells)
         self.assertIn("Craving for food or drink", cells)
+
+    def test_mondo_source_is_reported_only_for_retained_mondo_codes(self):
+        retained_row = {
+            "effect_meddra_id": "10028813",
+            "effect_name": "Nausea",
+            "mondo_codes": "1234567",
+            "mondo_mapping_sources": "direct_meddra | umls_from_meddra",
+            "preferred_mapping_codes": "422587007",
+        }
+        non_retained_row = {
+            "effect_meddra_id": "10028814",
+            "effect_name": "Vomiting",
+            "mondo_codes": "",
+            "mondo_mapping_sources": "direct_meddra | umls_from_meddra",
+            "preferred_mapping_codes": "422400008",
+        }
+
+        self.assertTrue(row_matches_mapping_source(retained_row, "mondo"))
+        self.assertFalse(row_matches_mapping_source(non_retained_row, "mondo"))
 
     def test_pubmedbert_is_only_reported_when_it_is_final_retained_source(self):
         row = {
@@ -1403,7 +1465,7 @@ class DrugEffectPairsReportTests(unittest.TestCase):
                 "umls_api_codes": 0,
                 "meddra_map_codes": 0,
                 "snomed_map_codes": 0,
-                "snomed_broader_codes": 0,
+                "snomed_broader_codes": 1,
                 "ohdsi_codes": 0,
                 "pubmedbert_codes": 0,
                 "mdr_parent_fallback": 3,
@@ -1414,7 +1476,7 @@ class DrugEffectPairsReportTests(unittest.TestCase):
                 "umls_api_codes": 0,
                 "meddra_map_codes": 0,
                 "snomed_map_codes": 0,
-                "snomed_broader_codes": 0,
+                "snomed_broader_codes": 1,
                 "ohdsi_codes": 0,
                 "pubmedbert_codes": 0,
                 "mdr_parent_fallback": 0,
@@ -1422,8 +1484,157 @@ class DrugEffectPairsReportTests(unittest.TestCase):
         )
 
         self.assertNotIn("MedDRA parent fallback suggestions", html)
+        self.assertNotIn("PubMedBERT disambiguation", html)
+        self.assertNotIn("SNOMED broader concept fallback", html)
+        self.assertNotIn("<td>OHDSI</td>", html)
         self.assertIn("Total MedDRA concepts", html)
         self.assertNotIn("<em>n/a</em>", html)
+
+    def test_load_bridge_coverage_summary_uses_source_prefixes_for_hpo_closure(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bridge_path = Path(tmpdir) / "bridge.csv"
+            with bridge_path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(
+                    handle,
+                    fieldnames=[
+                        "meddra_code",
+                        "source_prefix",
+                        "source_prefixes",
+                        "source_sabs",
+                    ],
+                )
+                writer.writeheader()
+                writer.writerow(
+                    {
+                        "meddra_code": "1001",
+                        "source_prefix": "UMLS",
+                        "source_prefixes": "UMLS | HP | SCTID",
+                        "source_sabs": "MDR | HPO | SNOMEDCT_US",
+                    }
+                )
+                writer.writerow(
+                    {
+                        "meddra_code": "1002",
+                        "source_prefix": "UMLS",
+                        "source_prefixes": "UMLS | SCTID",
+                        "source_sabs": "MDR | SNOMEDCT_US",
+                    }
+                )
+
+            summary = load_bridge_coverage_summary(bridge_path, "meddra_code", {"1001", "1002"})
+
+        self.assertEqual(summary["bridge_codes"], {"1001", "1002"})
+        self.assertEqual(summary["hpo_codes"], {"1001"})
+        self.assertEqual(summary["source_prefix_codes"]["HP"], {"1001"})
+        self.assertEqual(summary["source_prefix_codes"]["UMLS"], {"1001", "1002"})
+
+    def test_load_bridge_coverage_summary_reads_provenance_summary_schema(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bridge_path = Path(tmpdir) / "summary.csv"
+            with bridge_path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(
+                    handle,
+                    fieldnames=[
+                        "source_vocab",
+                        "source_code",
+                        "source_name",
+                        "path_count",
+                        "mondo_path_count",
+                        "hpo_path_count",
+                        "maps_to_mondo",
+                        "maps_to_hpo",
+                        "maps_to_both",
+                        "mondo_target_count",
+                        "hpo_target_count",
+                        "mondo_min_hops",
+                        "hpo_min_hops",
+                    ],
+                )
+                writer.writeheader()
+                writer.writerow(
+                    {
+                        "source_vocab": "MedDRA",
+                        "source_code": "1001",
+                        "source_name": "Alpha",
+                        "path_count": "3",
+                        "mondo_path_count": "2",
+                        "hpo_path_count": "1",
+                        "maps_to_mondo": "yes",
+                        "maps_to_hpo": "yes",
+                        "maps_to_both": "yes",
+                        "mondo_target_count": "1",
+                        "hpo_target_count": "1",
+                        "mondo_min_hops": "2",
+                        "hpo_min_hops": "3",
+                    }
+                )
+                writer.writerow(
+                    {
+                        "source_vocab": "MedDRA",
+                        "source_code": "1002",
+                        "source_name": "Beta",
+                        "path_count": "0",
+                        "mondo_path_count": "0",
+                        "hpo_path_count": "0",
+                        "maps_to_mondo": "no",
+                        "maps_to_hpo": "no",
+                        "maps_to_both": "no",
+                        "mondo_target_count": "0",
+                        "hpo_target_count": "0",
+                        "mondo_min_hops": "",
+                        "hpo_min_hops": "",
+                    }
+                )
+                writer.writerow(
+                    {
+                        "source_vocab": "SCTID",
+                        "source_code": "2001",
+                        "source_name": "Gamma",
+                        "path_count": "2",
+                        "mondo_path_count": "1",
+                        "hpo_path_count": "1",
+                        "maps_to_mondo": "yes",
+                        "maps_to_hpo": "yes",
+                        "maps_to_both": "yes",
+                        "mondo_target_count": "1",
+                        "hpo_target_count": "1",
+                        "mondo_min_hops": "1",
+                        "hpo_min_hops": "2",
+                    }
+                )
+
+            meddra_summary = load_bridge_coverage_summary(bridge_path, "meddra_code", {"1001", "1002"})
+            snomed_summary = load_bridge_coverage_summary(bridge_path, "snomed_code", {"2001"})
+
+        self.assertEqual(meddra_summary["bridge_codes"], {"1001"})
+        self.assertEqual(meddra_summary["hpo_codes"], {"1001"})
+        self.assertEqual(meddra_summary["source_prefix_codes"]["MONDO"], {"1001"})
+        self.assertEqual(meddra_summary["source_prefix_codes"]["HP"], {"1001"})
+        self.assertEqual(snomed_summary["bridge_codes"], {"2001"})
+        self.assertEqual(snomed_summary["hpo_codes"], {"2001"})
+
+    def test_load_bridge_coverage_summary_from_rows_tracks_hpo_only_rows(self):
+        rows = [
+            {
+                "effect_meddra_id": "1001",
+                "preferred_mapping_codes": "11111",
+                "mondo_codes": "11111",
+                "mondo_ids": "MONDO:1",
+                "mondo_mapping_sources": "direct_meddra | hpo_xref_from_meddra",
+            },
+            {
+                "effect_meddra_id": "1002",
+                "preferred_mapping_codes": "22222",
+                "mondo_codes": "",
+                "mondo_ids": "",
+                "mondo_mapping_sources": "hpo_xref_from_meddra",
+            },
+        ]
+
+        summary = load_bridge_coverage_summary_from_rows(rows, "effect_meddra_id", {"1001", "1002"})
+
+        self.assertEqual(summary["bridge_codes"], {"1001"})
+        self.assertEqual(summary["hpo_codes"], {"1001", "1002"})
 
     def test_render_mapping_source_section_html_renders_snomed_broader_section(self):
         html = render_mapping_source_section_html(
@@ -1544,13 +1755,13 @@ class DrugEffectPairsReportTests(unittest.TestCase):
             unmatched_concepts=635,
         )
 
-        self.assertIn("Unique MedDRA concepts", html)
-        self.assertIn("Share of total concepts", html)
+        self.assertIn("Unique MedDRA codes", html)
+        self.assertIn("Share of total codes", html)
         self.assertIn("2372", html)
         self.assertIn("78.9%", html)
         self.assertIn("11", html)
         self.assertIn("0.4%", html)
-        self.assertIn("Concepts with multiple preferred mappings", html)
+        self.assertIn("Codes with multiple preferred mappings", html)
         self.assertIn("635", html)
         self.assertIn("21.1%", html)
 

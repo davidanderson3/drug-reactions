@@ -13,9 +13,11 @@ from _drug_matching import (  # noqa: E402
     load_rxnorm_release_index,
     load_product_to_ingredients,
     load_product_vocab,
+    resolve_drug_list_to_ingredients,
     resolve_name_to_ingredients,
     resolve_drug_row_ingredient_ids,
 )
+from extract_drug_reac_json import build_target_match_aliases, row_may_match_target_alias  # noqa: E402
 
 
 class DrugMatchingRegressionTests(unittest.TestCase):
@@ -41,6 +43,17 @@ class DrugMatchingRegressionTests(unittest.TestCase):
             "",
             [],
             self.allowed_ingredient_ids,
+            self.ingredient_name,
+            self.ingredient_name_index,
+            brand_name_index=self.brand_name_index,
+        )
+
+    def resolve_glp1_ids(self, drug_label):
+        return resolve_drug_row_ingredient_ids(
+            drug_label,
+            "",
+            [],
+            {"1551291", "60548", "475968", "1991302"},
             self.ingredient_name,
             self.ingredient_name_index,
             brand_name_index=self.brand_name_index,
@@ -195,6 +208,41 @@ class DrugMatchingRegressionTests(unittest.TestCase):
     def test_resolves_trulicity_and_wegovy_wrappers(self):
         self.assertEqual(self.resolve_ids("Trulicity sop 1.5 mg/0.5 ml"), ["1551291"])
         self.assertEqual(self.resolve_ids("Wegovy fixdose"), ["1991302"])
+
+    def test_resolves_embedded_glp1_target_aliases_from_faers_free_text(self):
+        examples = {
+            "INSULIN DEGLUDEC W/LIRAGLUTIDE": "475968",
+            "Semaglutid": "1991302",
+            "TRULICIY": "1551291",
+            "OZ EMPIC": "1991302",
+            "SAXEN DA": "475968",
+            "Victozza": "475968",
+            "Other therapeutic products ^Ozempic^": "1991302",
+            "semaglutide compounded": "1991302",
+        }
+        for label, expected in examples.items():
+            self.assertEqual(self.resolve_glp1_ids(label), [expected], msg=label)
+
+    def test_glp1_prefilter_keeps_plain_text_variants(self):
+        resolution = resolve_drug_list_to_ingredients(
+            str(REPO_ROOT / "data" / "reference" / "glp1_faers_target_drugs.csv"),
+            ingredient_vocab_path=str(REPO_ROOT / "nSIDES for REAL-KG" / "vocab_rxnorm_ingredient.csv"),
+            ingredient_to_product_path=str(REPO_ROOT / "nSIDES for REAL-KG" / "vocab_rxnorm_ingredient_to_product.csv"),
+            product_vocab_path=str(REPO_ROOT / "nSIDES for REAL-KG" / "vocab_rxnorm_product.csv"),
+        )
+        aliases = build_target_match_aliases(
+            resolution["selected_ingredient_ids"],
+            resolution["ingredient_name"],
+            ingredient_brand_names=resolution["ingredient_brand_names"],
+        )
+        for label in [
+            "INSULIN DEGLUDEC/LIRAGLUTIDE",
+            "Semaglutid",
+            "TRULICIY",
+            "OZ EMPIC",
+            "SAXEN DA",
+        ]:
+            self.assertTrue(row_may_match_target_alias(label, "", aliases), msg=label)
 
     def test_resolves_zepbound_variants_to_tirzepatide(self):
         for label in [

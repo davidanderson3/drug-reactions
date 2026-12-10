@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import csv
+import difflib
 import gzip
 import json
 import os
@@ -10,7 +11,11 @@ import time
 from pathlib import Path
 
 from _drug_matching import (
+    TARGET_ALIAS_FUZZY_CUTOFF,
+    TARGET_ALIAS_FUZZY_MIN_LEN,
+    compact_drug_name,
     iter_rxnorm_lookup_terms,
+    normalize_drug_name,
     resolve_drug_list_to_ingredients,
     resolve_drug_row_ingredient_ids,
 )
@@ -20,6 +25,75 @@ from _source_requirements import require_sources, warn_missing_sources
 
 def norm_text(value):
     return " ".join(value.strip().lower().split())
+
+
+def prefixed_identifier(prefix, value):
+    value = (value or "").strip()
+    prefix = (prefix or "").strip()
+    if not prefix or not value:
+        return value
+    return f"{prefix}:{value}"
+
+
+def build_target_match_aliases(allowed_ingredient_ids, ingredient_name, ingredient_brand_names=None):
+    aliases = set()
+    for ingredient_id in allowed_ingredient_ids:
+        name = ingredient_name.get(ingredient_id)
+        if name:
+            aliases.add(normalize_drug_name(name))
+        for brand_name in (ingredient_brand_names or {}).get(ingredient_id, []):
+            aliases.add(normalize_drug_name(brand_name))
+    expanded = set()
+    for alias in aliases:
+        normalized = normalize_drug_name(alias)
+        if len(normalized) >= 3:
+            expanded.add(normalized)
+        compact = compact_drug_name(normalized)
+        if compact.endswith("e") and len(compact) >= 8:
+            expanded.add(compact[:-1])
+    return tuple(sorted({alias for alias in expanded if len(alias) >= 3}))
+
+
+def plausible_target_alias_fuzzy_token(token, alias_compact):
+    if len(alias_compact) < TARGET_ALIAS_FUZZY_MIN_LEN:
+        return False
+    if len(token) < TARGET_ALIAS_FUZZY_MIN_LEN:
+        return False
+    if token[0] != alias_compact[0]:
+        return False
+    if abs(len(token) - len(alias_compact)) > 3:
+        return False
+    if not (token.startswith(alias_compact[:3]) or alias_compact.startswith(token[:3])):
+        return False
+    return True
+
+
+def row_may_match_target_alias(drugname, prod_ai, target_aliases):
+    if not target_aliases:
+        return True
+    text = normalize_drug_name(f"{drugname or ''} {prod_ai or ''}")
+    if not text:
+        return False
+    padded_text = f" {text} "
+    compact_text = compact_drug_name(text)
+    tokens = [
+        token
+        for token in text.replace("-", " ").replace("/", " ").replace(",", " ").split()
+        if token
+    ]
+    for alias in target_aliases:
+        alias_compact = compact_drug_name(alias)
+        if f" {alias} " in padded_text:
+            return True
+        if alias_compact and alias_compact in compact_text:
+            return True
+        for token in tokens:
+            if not plausible_target_alias_fuzzy_token(token, alias_compact):
+                continue
+            if difflib.SequenceMatcher(None, token, alias_compact).ratio() >= TARGET_ALIAS_FUZZY_CUTOFF:
+                return True
+    return False
+
 
 def read_reactions(path, allowed_case_keys=None):
     reactions_by_key = {}
@@ -198,20 +272,40 @@ def load_or_build_mrconso_index(mrconso_path, cache_path, rebuild_cache):
 
 def load_mrconso_matches(mrconso_path, rxnorm_terms, meddra_terms, cache_path, rebuild_cache):
     index = load_or_build_mrconso_index(mrconso_path, cache_path, rebuild_cache)
-    term_to_cuis = index["term_to_cuis"]
     mdr_by_cui = index["mdr_by_cui"]
     snomed_by_cui = index["snomed_by_cui"]
     rxnorm_index = index["rxnorm_by_term"]
 
     rxnorm_by_term = {term: rxnorm_index.get(term, []) for term in rxnorm_terms}
-    meddra_by_term = {}
-    snomed_by_term = {}
-    for norm in meddra_terms:
-        for cui in term_to_cuis.get(norm, set()):
-            for entry in mdr_by_cui.get(cui, []):
-                meddra_by_term.setdefault(norm, []).append(entry)
-            for entry in snomed_by_cui.get(cui, []):
-                snomed_by_term.setdefault(norm, []).append(entry)
+    target_terms = set(meddra_terms)
+    meddra_by_term = {term: [] for term in target_terms}
+    snomed_by_term = {term: [] for term in target_terms}
+    exact_mdr_terms_by_cui = {}
+
+    # A FAERS REAC value is already a MedDRA term. Resolve its MedDRA code
+    # only from an active MDR atom with the same normalized text. Expanding
+    # the text through every UMLS source can pull an unrelated MDR concept
+    # from an acronym or cross-vocabulary homonym (for example, "Coma").
+    for cui, entries in mdr_by_cui.items():
+        for entry in entries:
+            normalized = norm_text(entry.get("str") or "")
+            if normalized not in target_terms:
+                continue
+            meddra_by_term[normalized].append(entry)
+            exact_mdr_terms_by_cui.setdefault(cui, set()).add(normalized)
+
+    # SNOMED evidence may come from the exact SNOMED text or from the CUI of
+    # the exact MedDRA atom, but never from a CUI found only through another
+    # vocabulary's text atom.
+    for cui, entries in snomed_by_cui.items():
+        exact_terms = exact_mdr_terms_by_cui.get(cui, set())
+        for entry in entries:
+            direct_term = norm_text(entry.get("str") or "")
+            related_terms = set(exact_terms)
+            if direct_term in target_terms:
+                related_terms.add(direct_term)
+            for normalized in related_terms:
+                snomed_by_term[normalized].append(entry)
 
     def dedupe(mapping):
         for norm, entries in list(mapping.items()):
@@ -235,8 +329,10 @@ def stream_mrconso_matches(mrconso_path, rxnorm_terms, meddra_terms):
     rxnorm_terms = set(rxnorm_terms)
     meddra_terms = set(meddra_terms)
     rxnorm_by_term = {term: [] for term in rxnorm_terms}
-    term_to_cuis = {}
+    exact_mdr_terms_by_cui = {}
     needed_cuis = set()
+    meddra_by_term = {term: [] for term in meddra_terms}
+    exact_snomed_by_term = {term: [] for term in meddra_terms}
 
     count = 0
     last_log = time.time()
@@ -265,11 +361,17 @@ def stream_mrconso_matches(mrconso_path, rxnorm_terms, meddra_terms):
                 rxnorm_by_term[norm].append(
                     {"cui": cui, "code": code, "tty": tty, "str": string}
                 )
-            if norm in meddra_terms:
-                term_to_cuis.setdefault(norm, set()).add(cui)
+            if sab == "MDR" and norm in meddra_terms:
+                meddra_by_term[norm].append(
+                    {"cui": cui, "code": code, "tty": tty, "str": string}
+                )
+                exact_mdr_terms_by_cui.setdefault(cui, set()).add(norm)
                 needed_cuis.add(cui)
+            elif sab == "SNOMEDCT_US" and norm in meddra_terms:
+                exact_snomed_by_term[norm].append(
+                    {"cui": cui, "code": code, "tty": tty, "str": string}
+                )
 
-    mdr_by_cui = {}
     snomed_by_cui = {}
     count = 0
     last_log = time.time()
@@ -294,23 +396,15 @@ def stream_mrconso_matches(mrconso_path, rxnorm_terms, meddra_terms):
                 continue
             if not string:
                 continue
-            if sab == "MDR":
-                mdr_by_cui.setdefault(cui, []).append(
-                    {"cui": cui, "code": code, "tty": tty, "str": string}
-                )
-            elif sab == "SNOMEDCT_US":
+            if sab == "SNOMEDCT_US":
                 snomed_by_cui.setdefault(cui, []).append(
                     {"cui": cui, "code": code, "tty": tty, "str": string}
                 )
 
-    meddra_by_term = {}
-    snomed_by_term = {}
-    for norm in meddra_terms:
-        for cui in term_to_cuis.get(norm, set()):
-            for entry in mdr_by_cui.get(cui, []):
-                meddra_by_term.setdefault(norm, []).append(entry)
-            for entry in snomed_by_cui.get(cui, []):
-                snomed_by_term.setdefault(norm, []).append(entry)
+    snomed_by_term = exact_snomed_by_term
+    for cui, terms in exact_mdr_terms_by_cui.items():
+        for normalized in terms:
+            snomed_by_term[normalized].extend(snomed_by_cui.get(cui, []))
 
     def dedupe(mapping):
         for norm, entries in list(mapping.items()):
@@ -336,6 +430,7 @@ def scan_relevant_drug_rows(
     ingredient_name,
     ingredient_name_index,
     brand_name_index,
+    ingredient_brand_names=None,
 ):
     case_keys = set()
     indication_keys = set()
@@ -343,6 +438,15 @@ def scan_relevant_drug_rows(
     scanned = 0
     matched_rows = 0
     last_log = time.time()
+    target_aliases = build_target_match_aliases(
+        allowed_ingredient_ids,
+        ingredient_name,
+        ingredient_brand_names=ingredient_brand_names,
+    )
+    print(
+        f"[info] Using {len(target_aliases):,} target drug-name aliases for fast FAERS prefilter",
+        file=sys.stderr,
+    )
 
     with open(drug_path, "r", encoding="latin-1", errors="replace", newline="") as f:
         reader = csv.reader(f, delimiter="$")
@@ -366,6 +470,8 @@ def scan_relevant_drug_rows(
 
             drugname = row[idx_drugname] if idx_drugname < len(row) else ""
             prod_ai = row[idx_prod_ai] if idx_prod_ai < len(row) else ""
+            if not row_may_match_target_alias(drugname, prod_ai, target_aliases):
+                continue
             matched_ingredient_ids = resolve_drug_row_ingredient_ids(
                 drugname,
                 prod_ai,
@@ -490,6 +596,7 @@ def write_drug_reactions(
     output_path,
     output_format,
     allowed_indication_keys=None,
+    case_key_prefix="",
 ):
     with open(drug_path, "r", encoding="latin-1", errors="replace", newline="") as f_in, open(
         output_path, "w", encoding="utf-8"
@@ -528,8 +635,11 @@ def write_drug_reactions(
             rxnorm_drugname = merge_rxnorm_matches(drugname, rxnorm_by_term)
             rxnorm_ingredient = merge_rxnorm_matches(prod_ai, rxnorm_by_term, allowed_tty={"IN"})
             obj = {
-                "caseid": row[idx_caseid],
-                "primaryid": row[idx_primaryid],
+                "caseid": prefixed_identifier(case_key_prefix, row[idx_caseid]),
+                "primaryid": prefixed_identifier(case_key_prefix, row[idx_primaryid]),
+                "source_caseid": row[idx_caseid],
+                "source_primaryid": row[idx_primaryid],
+                "source_case_key_prefix": case_key_prefix,
                 "drug": drug,
                 "rxnorm": {
                     "drugname": rxnorm_drugname,
@@ -651,6 +761,15 @@ def main():
         default=repo_path("nSIDES for REAL-KG", "vocab_rxnorm_product.csv"),
         help="RxNorm product vocabulary CSV used for brand-name expansion.",
     )
+    parser.add_argument(
+        "--case-key-prefix",
+        default="",
+        help=(
+            "Optional prefix added to emitted top-level caseid and primaryid values. "
+            "Use this when concatenating non-cumulative quarterly extracts so case "
+            "counts cannot collide across quarters."
+        ),
+    )
     args = parser.parse_args()
     require_sources(
         "scripts/extract_drug_reac_json.py",
@@ -725,6 +844,7 @@ def main():
         ingredient_name = drug_list_resolution["ingredient_name"]
         ingredient_name_index = drug_list_resolution["ingredient_name_index"]
         brand_name_index = drug_list_resolution["brand_name_index"]
+        ingredient_brand_names = drug_list_resolution["ingredient_brand_names"]
         print(
             (
                 f"[info] Loaded {len(drug_list_resolution['allowed_input_rxcuis']):,} numeric drug-list RxCUIs "
@@ -742,6 +862,7 @@ def main():
             ingredient_name,
             ingredient_name_index,
             brand_name_index,
+            ingredient_brand_names=ingredient_brand_names,
         )
 
     reactions_by_key = read_reactions(args.reac, allowed_case_keys=allowed_case_keys)
@@ -750,7 +871,16 @@ def main():
     rxnorm_terms = filtered_rxnorm_terms
     if rxnorm_terms is None:
         rxnorm_terms = collect_drug_rxnorm_terms(args.drug)
-    if allowed_indication_keys is None:
+    use_mrconso_cache = (
+        allowed_indication_keys is None
+        or (args.mrconso_cache and os.path.exists(args.mrconso_cache) and not args.rebuild_mrconso_cache)
+    )
+    if use_mrconso_cache:
+        if allowed_indication_keys is not None:
+            print(
+                f"[info] Using cached MRCONSO index for the drug-list-filtered subset: {args.mrconso_cache}",
+                file=sys.stderr,
+            )
         rxnorm_by_term, meddra_by_term, snomed_by_term = load_mrconso_matches(
             args.mrconso,
             rxnorm_terms,
@@ -783,6 +913,7 @@ def main():
         args.out,
         args.format,
         allowed_indication_keys=allowed_indication_keys,
+        case_key_prefix=args.case_key_prefix,
     )
 
 

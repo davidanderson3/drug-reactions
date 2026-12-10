@@ -155,6 +155,8 @@ GENERIC_DESCRIPTOR_TOKENS = {
 }
 APPROXIMATE_MATCH_MIN_LEN = 8
 APPROXIMATE_MATCH_CUTOFF = 0.93
+TARGET_ALIAS_FUZZY_MIN_LEN = 7
+TARGET_ALIAS_FUZZY_CUTOFF = 0.89
 BRAND_TERM_TYPES = {"BN", "Brand Name"}
 RXNORM_PRODUCT_TTYS = {"BN", "BPCK", "GPCK", "SBD", "SBDC", "SCD", "SCDC"}
 RXNORM_RELEASE_GRAPH_TTYS = RXNORM_PRODUCT_TTYS | {"SCDG", "SCDF"}
@@ -275,6 +277,7 @@ _APPROXIMATE_MATCH_CACHE = {}
 _INDEX_KEYS_CACHE = {}
 _TOKEN_PHRASE_INDEX_CACHE = {}
 _RESOLVE_NAME_CACHE = {}
+_TARGET_ALIAS_RECORDS_CACHE = {}
 DEFAULT_RXNORM_RELEASE_CANDIDATES = [
     Path.home() / "Downloads" / "RxNorm_full_04062026",
     Path.home() / "RxNorm_full_04062026",
@@ -374,6 +377,10 @@ def normalize_drug_name(text):
     normalized = re.sub(r"[^a-z0-9+\-/, ]+", " ", normalized)
     normalized = re.sub(r"\s+", " ", normalized).strip(" ,")
     return normalized
+
+
+def compact_drug_name(text):
+    return re.sub(r"[^a-z0-9]+", "", normalize_drug_name(text))
 
 
 def apply_known_token_aliases(value):
@@ -631,6 +638,121 @@ def leading_brand_prefix_ids(candidate, brand_name_index, ingredient_name_index=
         if normalized == brand or normalized.startswith(f"{brand} "):
             return set(ids)
     return set()
+
+
+def target_alias_records(allowed_ingredient_ids, ingredient_name, brand_name_index=None):
+    allowed_key = tuple(sorted(allowed_ingredient_ids or ()))
+    cache_key = (allowed_key, id(ingredient_name), id(brand_name_index))
+    cached = _TARGET_ALIAS_RECORDS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    aliases_by_id = defaultdict(set)
+    for ingredient_id in allowed_key:
+        name = ingredient_name.get(ingredient_id)
+        if name:
+            aliases_by_id[ingredient_id].add(name)
+
+    if brand_name_index is not None:
+        allowed_set = set(allowed_key)
+        for brand, ids in brand_name_index.items():
+            matched = set(ids) & allowed_set
+            if len(matched) == 1:
+                aliases_by_id[next(iter(matched))].add(brand)
+
+    records = []
+    for ingredient_id, aliases in aliases_by_id.items():
+        for alias in aliases:
+            normalized = normalize_drug_name(alias)
+            compact = compact_drug_name(alias)
+            if len(compact) < 3:
+                continue
+            records.append(
+                {
+                    "ingredient_id": ingredient_id,
+                    "alias": normalized,
+                    "compact": compact,
+                    "first": compact[0],
+                    "prefix3": compact[:3],
+                }
+            )
+            if compact.endswith("e") and len(compact) >= 8:
+                records.append(
+                    {
+                        "ingredient_id": ingredient_id,
+                        "alias": normalized[:-1].strip(),
+                        "compact": compact[:-1],
+                        "first": compact[0],
+                        "prefix3": compact[:3],
+                    }
+                )
+
+    deduped = []
+    seen = set()
+    for record in records:
+        key = (record["ingredient_id"], record["compact"])
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(record)
+    _TARGET_ALIAS_RECORDS_CACHE[cache_key] = tuple(deduped)
+    return _TARGET_ALIAS_RECORDS_CACHE[cache_key]
+
+
+def plausible_target_alias_fuzzy_token(token, record):
+    alias_compact = record["compact"]
+    if len(alias_compact) < TARGET_ALIAS_FUZZY_MIN_LEN:
+        return False
+    if len(token) < TARGET_ALIAS_FUZZY_MIN_LEN:
+        return False
+    if token[0] != record["first"]:
+        return False
+    if abs(len(token) - len(alias_compact)) > 3:
+        return False
+    if not (token.startswith(record["prefix3"]) or alias_compact.startswith(token[:3])):
+        return False
+    return True
+
+
+def target_alias_embedded_ids(
+    drug_label,
+    ingredient_label,
+    allowed_ingredient_ids,
+    ingredient_name,
+    brand_name_index=None,
+):
+    records = target_alias_records(
+        allowed_ingredient_ids,
+        ingredient_name,
+        brand_name_index=brand_name_index,
+    )
+    if not records:
+        return set()
+
+    text = normalize_drug_name(f"{drug_label or ''} {ingredient_label or ''}")
+    if not text:
+        return set()
+    token_set = set(text.split())
+    compact_text = compact_drug_name(text)
+    tokens = [token for token in normalized_word_tokens(text) if len(token) >= TARGET_ALIAS_FUZZY_MIN_LEN]
+
+    matched = set()
+    for record in records:
+        alias = record["alias"]
+        alias_compact = record["compact"]
+        if alias and alias in token_set:
+            matched.add(record["ingredient_id"])
+            continue
+        if alias_compact and alias_compact in compact_text:
+            matched.add(record["ingredient_id"])
+            continue
+        for token in tokens:
+            if not plausible_target_alias_fuzzy_token(token, record):
+                continue
+            if difflib.SequenceMatcher(None, token, alias_compact).ratio() >= TARGET_ALIAS_FUZZY_CUTOFF:
+                matched.add(record["ingredient_id"])
+                break
+    return matched
 
 
 def component_resolution_with_ignorable_b12(candidate, ingredient_name_index, brand_name_index=None):
@@ -1742,4 +1864,14 @@ def resolve_drug_row_ingredient_ids(
     )
     filtered_ids = [code for code in resolved_ids if code in allowed_ingredient_ids]
     keep_multi = preserve_explicit_multi_mapping(methods, family_expanded=family_expanded) and len(filtered_ids) > 1
+    if not filtered_ids:
+        embedded_ids = target_alias_embedded_ids(
+            drug_label,
+            ingredient_label,
+            allowed_ingredient_ids,
+            ingredient_name,
+            brand_name_index=brand_name_index,
+        )
+        filtered_ids = [code for code in embedded_ids if code in allowed_ingredient_ids]
+        keep_multi = len(filtered_ids) > 1
     return canonicalize(filtered_ids, keep_multi=keep_multi)
